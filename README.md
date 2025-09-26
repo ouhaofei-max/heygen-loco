@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # heygen-locolize
 
 此仓库包含 HeyGen 与 Dify 集成相关的工具及本地 GUI，原始代码来自 HeyGen Dify 插件项目。
@@ -32,3 +33,7 @@
 - 视频命名格式为 `{lang}_ai_{chapter}_v{num}_a.mp4`。
 - 本地脚本使用轮询检测 HeyGen 视频生成状态，必要时可改为 webhook 推送以减少轮询频率。
 
+=======
+# heygen-dify-plugin
+/
+>>>>>>> 9722b7b (Initial commit)
