@@ -4,4 +4,4 @@ typing_extensions>=4.0.0
 
 # Test / CI
 pytest>=7.0.0
-pytest-requests-mock>=1.10.0
+requests-mock>=1.10.0
