@@ -174,3 +174,17 @@ cython_debug/
 .DS_Store
 .AppleDouble
 .LSOverride
+
+# Local env file with API keys for HeyGen (do NOT commit)
+.env.heygen
+
+# macOS app bundle (large binary)
+HeyGenVideoGenerator.app/
+
+# Git bundle / archives
+*.bundle
+repo.bundle
+
+# logs and runtime artifacts
+*.log
+logs/

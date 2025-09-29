@@ -14,9 +14,20 @@ class HeyGenTool(Tool):
         self.default_template_id = "f5816b4a65764e068f0ada4f7b15162e"
 
     def _format_filename(self, lang: str, chapter: int) -> str:
+        """格式化文件名：ai-{lang}-{chapter}-v{num}.mp4"""
         self.video_count += 1
         video_num = f"{self.video_count:03d}"
-        return f"{lang}_ai_{chapter}_v{video_num}_a.mp4"
+
+        # 语言代码映射
+        lang_map = {
+            "zh": "cn",
+            "en": "en",
+            "ja": "jp",
+            "ko": "ko"
+        }
+        lang_code = lang_map.get(lang, lang)  # 如果没有映射，使用原语言代码
+
+        return f"ai-{lang_code}-{chapter}-v{video_num}.mp4"
 
     def _create_video(self, api_key: str, template_id: str, title: str, variables: dict) -> str:
         url = f"https://api.heygen.com/v2/template/{template_id}/generate"
