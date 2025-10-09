@@ -175,3 +175,5 @@ cython_debug/
 .DS_Store
 .AppleDouble
 .LSOverride
+# Local runtime files
+download_queue.db
