@@ -1,3 +1,80 @@
+# HeyGen 本地工具与 GUI
+
+这是一个用于与 HeyGen API 本地交互的工具集合。项目包含：
+
+- `local_heygen.py`：与 HeyGen API 交互并下载生成视频的客户端封装。
+- `gui_heygen.py`：用于批量生成与队列管理的本地 Tkinter GUI（适合在桌面运行）。
+- `batch_generate.py` / `scripts/`：批量生成示例与测试脚本。
+
+快速开始（本地）：
+
+1. 复制示例环境文件并编辑你的 HeyGen API Key：
+
+  cp .env.example .env
+  # 编辑 .env 并设置 HEYGEN_API_KEY
+
+2. 运行 GUI：
+
+  python3 gui_heygen.py
+
+3. 使用命令行批量生成：
+
+  python3 batch_generate.py --input batch_example.json
+
+更多使用说明请参见 `README_local.md`。
+# HeyGen Dify Plugin
+
+This plugin integrates the HeyGen API into Dify, allowing you to automate text-to-video generation by providing an audio URL. It's designed to work as a Dify Tool and leverages the HeyGen API to create videos from audio inputs.
+
+## 🚀 Features
+
+- **Automated Video Generation**: Converts an audio file (via URL) into a video using a default HeyGen template.
+- **Simple Configuration**: Requires only a HeyGen API key and the audio URL to get started.
+- **Customizable Naming**: Allows specifying language and chapter for output file naming conventions.
+- **Real-time Feedback**: Provides status updates during the video generation process.
+
+## 📦 Installation & Usage
+
+1.  **Package the Plugin**: Compress the entire plugin directory into a `zip` file. The zip file should contain `manifest.yaml`, `requirements.txt`, the `tools/` directory, and other necessary files at the root level.
+2.  **Upload to Dify**:
+    *   Navigate to the "Tools" section in Dify.
+    *   Click "Create Tool" and select "Upload".
+    *   Upload the `zip` file you created.
+3.  **Add to Your App**: Once uploaded, you can add the HeyGen plugin to your Dify application and use it in your workflows.
+
+## 🛠️ Configuration
+
+When adding the tool, you will need to configure the following:
+
+### Credentials
+
+-   **HeyGen API Key** (`heygen_api_key`): Your API key from the HeyGen platform. You can obtain it from your [HeyGen account settings](https://app.heygen.com/settings/api-key).
+
+### Parameters
+
+-   **Audio URL** (`audio_url`): **(Required)** The public URL of the audio file you want to convert into a video.
+-   **Language** (`lang`): (Optional) The language code for the video (e.g., `en`, `zh`). Defaults to `zh`. This is used for naming the output file.
+-   **Chapter** (`chapter`): (Optional) The chapter number. Defaults to `1`. This is also used for naming the output file.
+
+## 📝 Output
+
+The plugin will return a JSON object containing the following information upon successful video generation:
+
+```json
+{
+  "video_filename": "zh_ai_1_v001_a.mp4",
+  "video_url": "https://.../video.mp4",
+  "video_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+}
+```
+
+-   `video_filename`: The generated name for the video file.
+-   `video_url`: The direct URL to download the generated video.
+-   `video_id`: The unique identifier for the video on the HeyGen platform.
+
+## 📄 License
+
+This project is licensed under the MIT License. See the `LICENSE` file for details.
 # HeyGen Dify Plugin
 
 This plugin integrates the HeyGen API into Dify, allowing you to automate text-to-video generation by providing an audio URL. It's designed to work as a Dify Tool and leverages the HeyGen API to create videos from audio inputs.
