@@ -22,7 +22,7 @@ jobs:
       - name: Run tests
         run: |
           if [ -f pytest.ini ] || [ -d tests ] || ls test_*.py >/dev/null 2>&1; then
-            pytest -q || true
+            pytest -q
           else
             echo "No tests detected"
           fi
