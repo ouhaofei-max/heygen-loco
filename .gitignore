@@ -175,3 +175,14 @@ cython_debug/
 .DS_Store
 .AppleDouble
 .LSOverride
+# Ignore generated and temporary files
+*.pyc
+__pycache__/
+.DS_Store
+*.db
+*.sqlite
+*.mp4
+release.zip
+tmp_release/
+test_assets/sample.bin
+
