@@ -1,0 +1,27 @@
+name: PR 打开 - 贡献者提醒
+
+on:
+  pull_request:
+    types: [opened, reopened]
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 发布提醒评论
+        uses: actions/github-script@v6
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const lines = [
+              '感谢你提交 PR！请在合并前确认：',
+              '',
+              '- 已运行 `make install-hooks` 并启用了本地 pre-push 检查。',
+              '- 变更中不包含任何密钥或凭证（CI 会使用 gitleaks 扫描）。',
+              '- 如遇误报或需要人工复核，请在本 PR 下留言并 @ 项目维护者。',
+              '',
+              '更多贡献说明请参见 CONTRIBUTING.md。',
+            ];
+            const body = lines.join('\n');
+            await github.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: context.payload.pull_request.number, body });
+
