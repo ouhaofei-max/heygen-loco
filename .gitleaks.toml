@@ -1,0 +1,10 @@
+title = "gitleaks rules for heygen-loco"
+
+[[rules]]
+description = "Ignore build artifacts and reports"
+regex = '''(?i)gitleaks-report|gitleaks-report-final|gitleaks-report-after-rewrite'''
+allowlist = ["gitleaks-report.json"]
+
+[[rules]]
+description = "Ignore .venv and site-packages"
+paths = ['.venv', 'venv', 'site-packages']
