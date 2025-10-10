@@ -17,12 +17,45 @@ jobs:
           curl -sSL https://github.com/zricethezav/gitleaks/releases/latest/download/gitleaks-linux-amd64 -o gitleaks
           chmod +x gitleaks
 
-      - name: Run gitleaks
+      - name: Run gitleaks (generate report)
+        continue-on-error: true
         run: |
-          ./gitleaks detect --source=. --report-path gitleaks-ci-report.json --report-format json
+          ./gitleaks detect --source=. --report-path gitleaks-ci-report.json --report-format json || true
 
       - name: Upload report
         uses: actions/upload-artifact@v4
         with:
           name: gitleaks-report
           path: gitleaks-ci-report.json
+
+      - name: Post summary to PR (if applicable)
+        uses: actions/github-script@v6
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const path = 'gitleaks-ci-report.json';
+            if (!fs.existsSync(path)) { core.info('No gitleaks report found'); return }
+            const data = JSON.parse(fs.readFileSync(path,'utf8'));
+            const count = data.length || 0;
+            if (count === 0) { core.info('No findings'); return }
+            const lines = data.slice(0,10).map(d => `- ${d.File || d.file || 'unknown'}:${d.StartLine || d.start_line || '?'} -> ${ (d.Match||d.Secret||'').toString().slice(0,80) }`);
+            const body = `gitleaks detected **${count}** potential secrets in this PR/branch. First findings:\n${lines.join('\n')}`;
+            if (context.eventName === 'pull_request' && context.payload.pull_request) {
+              const pr = context.payload.pull_request.number;
+              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: pr, body });
+            } else {
+              core.info('Not a pull_request event; skipping comment')
+            }
+
+      - name: Fail if gitleaks found secrets
+        run: |
+          if [ -f gitleaks-ci-report.json ]; then
+            COUNT=$(jq '. | length' gitleaks-ci-report.json || echo 0)
+            echo "gitleaks findings: $COUNT"
+            if [ "$COUNT" -gt 0 ]; then
+              echo "gitleaks found secrets, failing the job as configured"; exit 1
+            fi
+          else
+            echo 'No report file found'; exit 0
+          fi
