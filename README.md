@@ -31,6 +31,14 @@ helper scripts and a git hook configuration. To enable local pre-push checks run
 ```bash
 # Install git hooks locally (run once per clone)
 bash scripts/setup_hooks.sh
+# or with Make (if you have make):
+make install-hooks
+
+## One-line installer (use with caution)
+If you prefer a one-liner, you can run the setup script directly from the repository (review the script first):
+
+# Review before running!
+curl -fsSL https://raw.githubusercontent.com/ouhaofei-max/heygen-loco/release/v1.0/scripts/setup_hooks.sh | bash
 ```
 
 The pre-push hook runs `gitleaks` if installed, or falls back to a conservative
