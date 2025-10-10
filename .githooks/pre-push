@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Pre-push hook: run the prepush check script
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+exec "$SCRIPT_DIR/scripts/prepush_check.sh"
