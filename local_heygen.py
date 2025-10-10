@@ -59,10 +59,25 @@ class LocalHeyGenVideoGenerator:
 
         return videos_by_lang
 
-    def _format_filename(self, lang: str, chapter: int) -> str:
-        """格式化文件名并返回完整路径：{base_dir}/{lang}/chapter_{chapter}/ai-{lang}-{chapter}-v{num}.mp4"""
-        self.video_count += 1
-        video_num = f"{self.video_count:03d}"
+    def _format_filename(self, lang: str, chapter: int, seq_num: int = None) -> str:
+        """格式化文件名并返回完整路径：{base_dir}/{lang}/chapter_{chapter}/ai-{lang}-{chapter}-v{num}.mp4
+
+        新增参数（保持向后兼容）：
+        - ensure_unique_in_dir (布尔): 如果为 True，会在目标章节目录中扫描现有同名前缀文件并挑选下一个可用序号，避免覆盖并生成可预测的 vNNN 名称。
+        """
+        # If caller provided an explicit sequence number, use it (deterministic naming)
+        video_num = None
+        if seq_num is not None:
+            try:
+                video_num = f"{int(seq_num):03d}"
+            except Exception:
+                video_num = None
+
+        # by default increment session counter when no explicit seq_num provided
+        if video_num is None:
+            self.video_count += 1
+            video_num = f"{self.video_count:03d}"
+        # Note: callers can pass `ensure_unique_in_dir=True` by calling with keyword arg via direct call in code.
 
         # 语言代码映射
         lang_map = {
@@ -74,12 +89,80 @@ class LocalHeyGenVideoGenerator:
         lang_code = lang_map.get(lang, lang)  # 如果没有映射，使用原语言代码
 
         # 创建文件夹结构
-        import os
+        import os, re
         dir_path = os.path.join(self.output_base_dir, lang, f"chapter_{chapter}")
         os.makedirs(dir_path, exist_ok=True)
 
+        # If caller set attribute _ensure_unique_next (legacy) and no explicit seq provided,
+        # compute next free index in this dir
+        try:
+            ensure_unique = getattr(self, '_ensure_unique_next', False)
+        except Exception:
+            ensure_unique = False
+
+        if ensure_unique and seq_num is None:
+            # scan for files matching ai-{lang_code}-{chapter}-vNNN.mp4 and pick next NNN
+            pattern = re.compile(rf"^ai-{re.escape(lang_code)}-{chapter}-v(\d{{3}})\.mp4$")
+            existing_nums = []
+            try:
+                for f in os.listdir(dir_path):
+                    m = pattern.match(f)
+                    if m:
+                        try:
+                            existing_nums.append(int(m.group(1)))
+                        except Exception:
+                            pass
+            except Exception:
+                existing_nums = []
+            next_num = 1
+            if existing_nums:
+                next_num = max(existing_nums) + 1
+            video_num = f"{next_num:03d}"
+            # clear the flag for future calls
+            try:
+                delattr(self, '_ensure_unique_next')
+            except Exception:
+                try:
+                    del self._ensure_unique_next
+                except Exception:
+                    pass
+
         filename = f"ai-{lang_code}-{chapter}-v{video_num}.mp4"
         return os.path.join(dir_path, filename)
+
+    def get_next_sequence(self, lang: str, chapter: int) -> int:
+        """扫描目标章节目录并返回下一个可用的序号（整数）—不创建文件。
+
+        例如，如果目录中已有 v001, v002 则返回 3。
+        """
+        import re
+        import os
+        # map language to file code same as _format_filename
+        lang_map = {
+            "zh": "cn",
+            "en": "en",
+            "ja": "jp",
+            "ko": "ko"
+        }
+        lang_code = lang_map.get(lang, lang)
+        dir_path = os.path.join(self.output_base_dir, lang, f"chapter_{chapter}")
+        if not os.path.exists(dir_path):
+            return 1
+        pattern = re.compile(rf"^ai-{re.escape(lang_code)}-{chapter}-v(\d{{3}})\.mp4$")
+        existing = []
+        try:
+            for f in os.listdir(dir_path):
+                m = pattern.match(f)
+                if m:
+                    try:
+                        existing.append(int(m.group(1)))
+                    except Exception:
+                        pass
+        except Exception:
+            return 1
+        if not existing:
+            return 1
+        return max(existing) + 1
 
     def get_template_variables(self, template_id: str) -> dict:
         """获取模板的变量信息"""
@@ -94,6 +177,97 @@ class LocalHeyGenVideoGenerator:
         variables = data.get("data", {}).get("variables", {})
         print(f"模板支持的变量: {list(variables.keys()) if variables else '无'}")
         return variables
+
+    def list_avatars(self) -> list:
+        """从 HeyGen 列出可用的 avatars，返回 list of {"id":..., "name":...}"""
+        urls = [
+            "https://api.heygen.com/v1/avatars",
+            "https://api.heygen.com/v2/avatars",
+        ]
+        headers = {"X-Api-Key": self.api_key, "Accept": "application/json"}
+        last_err = None
+        for url in urls:
+            try:
+                resp = requests.get(url, headers=headers, timeout=10)
+                resp.raise_for_status()
+                j = resp.json()
+                # try common shapes
+                data = None
+                # normalize to a list of items regardless of wrapper shape
+                if isinstance(j, dict):
+                    data = j.get("data") or j.get("avatars") or j.get("items") or j.get("result")
+                elif isinstance(j, list):
+                    data = j
+                else:
+                    data = None
+
+                # if data is a dict wrapping the real list under 'avatars'
+                if isinstance(data, dict):
+                    if 'avatars' in data and isinstance(data['avatars'], list):
+                        data = data['avatars']
+                    elif 'items' in data and isinstance(data['items'], list):
+                        data = data['items']
+
+                items = []
+                if isinstance(data, list):
+                    for it in data:
+                        if isinstance(it, dict):
+                            # common fields in HeyGen responses: avatar_id, avatar_name
+                            _id = it.get("id") or it.get("avatar_id") or it.get("_id") or it.get("avatarId")
+                            _name = it.get("name") or it.get("avatar_name") or it.get("label") or it.get("title")
+                            if _id:
+                                items.append({"id": _id, "name": _name or _id})
+                return items
+            except Exception as e:
+                last_err = e
+                continue
+        # if reached here, raise the last exception for visibility
+        if last_err:
+            raise RuntimeError(f"Failed to list avatars: {last_err}")
+        return []
+
+    def list_voices(self) -> list:
+        """从 HeyGen 列出可用的 voices，返回 list of {"id":..., "name":...}"""
+        urls = [
+            "https://api.heygen.com/v1/voices",
+            "https://api.heygen.com/v2/voices",
+        ]
+        headers = {"X-Api-Key": self.api_key, "Accept": "application/json"}
+        last_err = None
+        for url in urls:
+            try:
+                resp = requests.get(url, headers=headers, timeout=10)
+                resp.raise_for_status()
+                j = resp.json()
+                # normalize structure
+                if isinstance(j, dict):
+                    data = j.get("data") or j.get("voices") or j.get("items") or j.get("result")
+                elif isinstance(j, list):
+                    data = j
+                else:
+                    data = None
+
+                if isinstance(data, dict):
+                    if 'voices' in data and isinstance(data['voices'], list):
+                        data = data['voices']
+                    elif 'items' in data and isinstance(data['items'], list):
+                        data = data['items']
+
+                items = []
+                if isinstance(data, list):
+                    for it in data:
+                        if isinstance(it, dict):
+                            _id = it.get("id") or it.get("voice_id") or it.get("_id") or it.get("voiceId")
+                            _name = it.get("name") or it.get("label") or it.get("title")
+                            if _id:
+                                items.append({"id": _id, "name": _name or _id})
+                return items
+            except Exception as e:
+                last_err = e
+                continue
+        if last_err:
+            raise RuntimeError(f"Failed to list voices: {last_err}")
+        return []
 
     def _create_video_from_template(self, template_id: str, title: str, variables: dict, dimension: dict = None) -> str:
         """使用模板变量生成视频，支持可选的 dimension 字段"""
@@ -206,27 +380,50 @@ class LocalHeyGenVideoGenerator:
             time.sleep(5)
 
     def _download_video(self, video_url: str, filename: str, progress_callback=None) -> None:
-        """下载视频文件，支持进度显示"""
+        """下载视频文件，支持进度显示，并在出错时记录详细日志到 <target_dir>/download_errors.log"""
         import os
+        import time
+        import traceback
+
+        target_dir = os.path.dirname(filename) or '.'
+        os.makedirs(target_dir, exist_ok=True)
+        log_file = os.path.join(target_dir, 'download_errors.log')
+
+        def _log(msg: str):
+            try:
+                with open(log_file, 'a', encoding='utf-8') as lh:
+                    lh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+            except Exception:
+                pass
 
         print(f"💾 正在下载视频到 {filename}...")
+        _log(f"START_DOWNLOAD url={video_url} target={filename}")
 
-        # 确保目录存在（虽然_format_filename已经创建了）
-        os.makedirs(os.path.dirname(filename), exist_ok=True)
+        tmp_filename = filename + '.part'
+        try:
+            resp = requests.get(video_url, stream=True, timeout=60)
+            resp.raise_for_status()
 
-        resp = requests.get(video_url, stream=True, timeout=60)
-        resp.raise_for_status()
+            total_size = int(resp.headers.get('content-length', 0) or 0)
+            downloaded_size = 0
 
-        total_size = int(resp.headers.get('content-length', 0))
-        downloaded_size = 0
-
-        with open(filename, 'wb') as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
+            with open(tmp_filename, 'wb') as f:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if not chunk:
+                        continue
+                    try:
+                        f.write(chunk)
+                        f.flush()
+                        try:
+                            os.fsync(f.fileno())
+                        except Exception:
+                            # fsync may not be available on all platforms/FS; ignore
+                            pass
+                    except Exception as e:
+                        _log(f"WRITE_ERROR wrote={downloaded_size} err={e}")
+                        raise
                     downloaded_size += len(chunk)
 
-                    # 显示下载进度并回调
                     if total_size > 0:
                         progress = (downloaded_size / total_size) * 100
                         if progress_callback:
@@ -241,9 +438,59 @@ class LocalHeyGenVideoGenerator:
                             except Exception:
                                 pass
 
-        print()  # 换行
-        file_size_mb = os.path.getsize(filename) / (1024 * 1024)
-        print(".1f")
+            # atomic rename
+            try:
+                os.replace(tmp_filename, filename)
+            except Exception as e:
+                _log(f"RENAME_ERROR tmp={tmp_filename} -> {filename} err={e}")
+                raise
+
+            file_size_mb = os.path.getsize(filename) / (1024 * 1024)
+            _log(f"COMPLETE size_bytes={int(file_size_mb * 1024 * 1024)}")
+            print(f"下载完成，大小: {file_size_mb:.2f} MB")
+
+            # Attempt to unreserve seq in GUI status file if present (best-effort)
+            try:
+                # filename expected pattern: .../videos/<lang>/chapter_<chapter>/ai-<langcode>-<chapter>-vNNN.mp4
+                import json
+                bn = os.path.basename(filename)
+                m = None
+                try:
+                    import re
+                    m = re.match(r"^ai-([a-zA-Z0-9]+)-(\d+)-v(\d{3})\.mp4$", bn)
+                except Exception:
+                    m = None
+                if m:
+                    lang_code = m.group(1)
+                    chapter_str = m.group(2)
+                    seq_s = m.group(3)
+                    try:
+                        seq_i = int(seq_s)
+                        chapter_i = int(chapter_str)
+                        # map lang_code back to lang (best-effort)
+                        reverse_map = {"cn": "zh", "en": "en", "jp": "ja", "ko": "ko"}
+                        lang = reverse_map.get(lang_code, lang_code)
+                        try:
+                            import download_queue
+                            download_queue.unreserve_seq(lang, chapter_i, seq_i)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        except Exception as e:
+            tb = traceback.format_exc()
+            _log(f"ERROR during download: {e}. TRACE: {tb}")
+            # if partial exists, log its size
+            try:
+                if os.path.exists(tmp_filename):
+                    _log(f"PARTIAL_EXISTS {tmp_filename} size={os.path.getsize(tmp_filename)}")
+            except Exception:
+                pass
+            # re-raise so callers become aware
+            raise
 
     def generate_video(self, audio_url: str = None, text: str = None, custom_variables: dict = None,
                       lang: str = "zh", chapter: int = 1, title: str = "New Video",
