@@ -60,12 +60,19 @@ pip install -r requirements_local.txt
 ### 方式1：环境变量（推荐）
 
 ```bash
-export HEYGEN_API_KEY="ODQxNzM4ZWViNmYyNDViNTk5YjRmMTFiZTIxNDU3YmMtMTc1ODg1NDc0NA=="
+export HEYGEN_API_KEY="<YOUR_HEYGEN_API_KEY_HERE>"
 ```
 
-### 方式2：.env.heygen文件
+### 方式2：.env.heygen 文件（可选）
 
-项目中已经创建了`.env.heygen`文件，API密钥已填入其中。
+为避免把明文密钥放入仓库，我们提供了一个示例文件 `.env.example` 或 `.env.heygen.example`，你可以复制并填入自己的 API 密钥：
+
+```bash
+cp .env.example .env.heygen
+# 然后编辑 .env.heygen，把 <YOUR_HEYGEN_API_KEY_HERE> 替换为你自己的密钥
+```
+
+请不要将带有真实密钥的文件直接提交到版本库。
 
 ### 测试API连接
 

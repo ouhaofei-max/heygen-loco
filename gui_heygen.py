@@ -3,13 +3,17 @@
 HeyGen视频生成器 - 图形用户界面
 """
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 import threading
 import os
 import json
 from dotenv import load_dotenv
 from local_heygen import LocalHeyGenVideoGenerator
 import batch_generate as batch_mod
+import time
+import pathlib
+from collections import deque
+import download_queue
 
 # 加载环境变量
 load_dotenv('.env.heygen')
@@ -39,7 +43,7 @@ class HeyGenGUI:
 
         self.generator = LocalHeyGenVideoGenerator(self.api_key)
 
-        # determine API plan from environment (default to 'free')
+    # determine API plan from environment (default to 'free')
         self.api_plan = os.getenv('HEYGEN_API_PLAN', 'free').strip().lower()
         # allowed resolutions based on plan
         if self.api_plan in ('pro', 'scale'):
@@ -56,6 +60,17 @@ class HeyGenGUI:
         self.root.focus_force()
         self.root.attributes('-topmost', True)
         self.root.after(1000, lambda: self.root.attributes('-topmost', False))
+
+        # status file path and history length (can be overridden via env)
+        default_status_path = os.getenv('HEYGEN_GUI_STATUS_PATH') or (pathlib.Path(os.getcwd()) / '.heygen_gui_status.json')
+        try:
+            self.status_path = pathlib.Path(default_status_path)
+        except Exception:
+            self.status_path = pathlib.Path(os.getcwd()) / '.heygen_gui_status.json'
+        try:
+            self.status_history_len = int(os.getenv('HEYGEN_GUI_STATUS_HISTORY', '50'))
+        except Exception:
+            self.status_history_len = 50
 
     def center_window(self):
         """将窗口居中显示"""
@@ -109,6 +124,10 @@ class HeyGenGUI:
         # 输入框列表和变量
         self.input_entries = []
         self.input_vars = []
+        # 每个输入对应的序号标签（用于显示分配的 vNNN 编号）
+        self.input_seq_labels = []
+        # 每个输入对应的手动序号覆盖（如果用户手动设置），与 input_seq_labels 对齐
+        self.input_manual_seq = []
 
         # 控制按钮框架
         control_frame = ttk.Frame(self.multi_input_frame)
@@ -159,6 +178,31 @@ class HeyGenGUI:
         self.template_entry = ttk.Entry(self.main_frame, textvariable=self.template_var, width=50)
         self.template_entry.grid(row=7, column=1, sticky=(tk.W, tk.E), pady=5, padx=(10, 0))
 
+        # API Key 输入（可覆盖环境变量，避免 401）
+        ttk.Label(self.main_frame, text="API Key:").grid(row=7, column=2, sticky=tk.W, pady=5, padx=(10,0))
+        self.api_key_entry_var = tk.StringVar()
+        # 初始填充掩码
+        try:
+            import os
+            raw = os.getenv('HEYGEN_API_KEY') or self.generator.api_key or ''
+        except Exception:
+            raw = ''
+        def _mask(k):
+            if not k:
+                return ''
+            k = str(k)
+            if len(k) <= 8:
+                return k[:2] + '****' + k[-2:]
+            return k[:4] + '...' + k[-4:]
+        self.api_key_entry_var.set(_mask(raw))
+        self.api_key_entry = ttk.Entry(self.main_frame, textvariable=self.api_key_entry_var, width=36)
+        self.api_key_entry.grid(row=7, column=3, sticky=(tk.W, tk.E), pady=5, padx=(5, 0))
+        ttk.Button(self.main_frame, text="应用 Key", command=self.apply_api_key_from_entry).grid(row=7, column=4, sticky=tk.W, padx=(5,0))
+        # 新增：从剪贴板粘贴完整 Key 并应用
+        ttk.Button(self.main_frame, text="粘贴并应用", command=lambda: self.paste_key_from_clipboard_and_apply()).grid(row=7, column=5, sticky=tk.W, padx=(5,0))
+        # 新增：保存当前 Key 到 .env.heygen（会提示确认）
+        ttk.Button(self.main_frame, text="保存到 .env", command=lambda: self.save_key_to_envfile()).grid(row=7, column=6, sticky=tk.W, padx=(5,0))
+
         # 预设 / avatar / voice / 并发 / 下载 控件
         options_frame = ttk.Frame(self.main_frame)
         options_frame.grid(row=8, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
@@ -188,8 +232,17 @@ class HeyGenGUI:
         self.voice_var = tk.StringVar()
         ttk.Entry(options_frame, textvariable=self.voice_var, width=30).grid(row=1, column=1, sticky=tk.W, pady=(5,0), padx=(5,15))
 
-    # 并发: 不再通过独立控件设置，并发由输入项数量决定（每段一任务）
-    # （原来的并发控件被移除）
+        # refresh avatars/voices 按钮和状态
+        ttk.Button(options_frame, text="刷新头像/声音", command=self.refresh_avatars_voices).grid(row=1, column=2, sticky=tk.W, padx=(5,10))
+        self.avail_status_var = tk.StringVar(value="未加载")
+        ttk.Label(options_frame, textvariable=self.avail_status_var).grid(row=1, column=3, sticky=tk.W)
+
+        # 缓存可用列表
+        self._available_avatars = []  # list of {id,name}
+        self._available_voices = []
+
+        # 并发: 不再通过独立控件设置，并发由输入项数量决定（每段一任务）
+        # （原来的并发控件被移除）
 
         # 下载开关
         self.download_var = tk.BooleanVar(value=True)
@@ -215,11 +268,17 @@ class HeyGenGUI:
                                       command=self.start_generation)
         self.generate_btn.grid(row=0, column=0, padx=(0, 10))
 
+        # 队列监控按钮（打开队列管理窗口）
+        ttk.Button(button_frame, text="队列监控", command=self.open_queue_monitor).grid(row=0, column=5, padx=(0,10))
+
         # 查看视频按钮
         ttk.Button(button_frame, text="查看已下载视频", command=self.show_downloaded_videos).grid(row=0, column=1, padx=(0, 10))
 
         # 清除按钮
         ttk.Button(button_frame, text="清除", command=self.clear_form).grid(row=0, column=2, padx=(0, 10))
+
+        # 复制状态按钮（将状态文本复制到剪贴板，便于粘贴错误信息）
+        ttk.Button(button_frame, text="复制状态", command=self.copy_status_to_clipboard).grid(row=0, column=4, padx=(0, 10))
 
         # 退出按钮
         ttk.Button(button_frame, text="退出", command=self.root.quit).grid(row=0, column=3)
@@ -238,6 +297,9 @@ class HeyGenGUI:
 
         self.status_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
         scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S))
+
+        # 右键菜单: 复制/清空状态
+        self.status_text.bind('<Button-3>', self._on_status_right_click)
 
         # 进度条
         self.progress_var = tk.DoubleVar()
@@ -276,6 +338,15 @@ class HeyGenGUI:
 
             self.input_entries.append((text_widget, res_var))
             self.input_vars.append(None)  # 文字用None作为占位符
+            seq_label = ttk.Label(entry_frame, text="编号: -")
+            seq_label.pack(side=tk.LEFT, padx=(5,5))
+            self.input_seq_labels.append(seq_label)
+            # 默认没有手动序号
+            self.input_manual_seq.append(None)
+            # 编辑按钮，允许用户手动设置 seq（会持久化到 status 文件）
+            idx_local = len(self.input_seq_labels) - 1
+            edit_btn = ttk.Button(entry_frame, text="编辑序号", command=lambda idx=idx_local: self._on_edit_seq(idx))
+            edit_btn.pack(side=tk.LEFT, padx=(2,5))
 
         elif mode == "multi_audio":
             # 音频URL输入框
@@ -288,6 +359,14 @@ class HeyGenGUI:
 
             self.input_entries.append(None)  # 音频用None作为占位符
             self.input_vars.append(var)
+            seq_label = ttk.Label(entry_frame, text="编号: -")
+            seq_label.pack(side=tk.LEFT, padx=(5,5))
+            self.input_seq_labels.append(seq_label)
+            # 手动序号占位
+            self.input_manual_seq.append(None)
+            idx_local = len(self.input_seq_labels) - 1
+            edit_btn = ttk.Button(entry_frame, text="编辑序号", command=lambda idx=idx_local: self._on_edit_seq(idx))
+            edit_btn.pack(side=tk.LEFT, padx=(2,5))
 
         # 删除按钮
         delete_btn = ttk.Button(entry_frame, text="🗑️",
@@ -314,9 +393,114 @@ class HeyGenGUI:
                 self.input_entries.pop(index)
                 if index < len(self.input_vars):
                     self.input_vars.pop(index)
+            # 从序号标签列表中移除对应项（如果存在）
+            if index < len(self.input_seq_labels):
+                self.input_seq_labels.pop(index)
+            if index < len(self.input_manual_seq):
+                self.input_manual_seq.pop(index)
 
             # 重新编号剩余的标签
             self.renumber_entries()
+
+    def _on_edit_seq(self, index: int):
+        """Allow user to manually set or clear the seq for a specific input."""
+        try:
+            # prompt user for integer or blank to clear
+            cur = None
+            try:
+                cur = self.input_manual_seq[index]
+            except Exception:
+                cur = None
+
+            prompt = f"为输入 {index+1} 设置手动序号 (留空以清除):"
+            val = simpledialog.askstring("编辑序号", prompt)
+            if val is None:
+                return  # user cancelled
+            val = val.strip()
+            if val == "":
+                # clear manual
+                self.input_manual_seq[index] = None
+                # update label to show reserved or -
+                try:
+                    lbl = self.input_seq_labels[index]
+                    # if label currently shows a number, keep it; otherwise show -
+                    lbl_text = lbl.cget('text') if hasattr(lbl, 'cget') else f"编号: -"
+                    if '编号:' in lbl_text:
+                        # leave as-is (reserved value remains)
+                        pass
+                except Exception:
+                    pass
+                # unreserve in DB if possible
+                try:
+                    # try to parse current label to find seq to unreserve
+                    try:
+                        lbl = self.input_seq_labels[index]
+                        txt = lbl.cget('text') if hasattr(lbl, 'cget') else ''
+                        import re
+                        m = re.search(r"(\d{3})", txt)
+                        if m:
+                            seq_to = int(m.group(1))
+                            download_queue.unreserve_seq(self.lang_var.get(), self.chapter_var.get(), seq_to)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                return
+
+            # validate integer
+            try:
+                seq_i = int(val)
+                if seq_i < 1:
+                    raise ValueError()
+            except Exception:
+                messagebox.showerror('输入错误', '请输入大于0的整数或留空以清除')
+                return
+
+            # set manual seq and persist
+            try:
+                self.input_manual_seq[index] = seq_i
+                # update label
+                try:
+                    lbl = self.input_seq_labels[index]
+                    lbl.config(text=f"编号: {seq_i:03d}")
+                except Exception:
+                    pass
+                # try to reserve the specific seq in DB
+                try:
+                    ok = download_queue.reserve_specific_seq(self.lang_var.get(), self.chapter_var.get(), seq_i)
+                    if not ok:
+                        messagebox.showwarning('冲突', f'序号 {seq_i} 已被占用，系统将尝试分配下一个可用序号')
+                        # try allocating next available via DB
+                        try:
+                            seq_i = download_queue.reserve_seq(self.lang_var.get(), self.chapter_var.get())
+                            self.input_manual_seq[index] = seq_i
+                            try:
+                                lbl = self.input_seq_labels[index]
+                                lbl.config(text=f"编号: {int(seq_i):03d}")
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                except Exception:
+                    # fallback: try DB auto-reserve
+                    try:
+                        seq_i = download_queue.reserve_seq(self.lang_var.get(), self.chapter_var.get())
+                        self.input_manual_seq[index] = seq_i
+                    except Exception:
+                        pass
+                try:
+                    self._write_status_file({'last_action': 'manual_seq_set', 'index': index, 'seq': seq_i})
+                except Exception:
+                    pass
+            except Exception:
+                messagebox.showerror('错误', '设置序号失败')
+        except Exception:
+            # outer catch-all to avoid background thread crashes from unhandled errors
+            try:
+                messagebox.showerror('错误', '编辑序号出现异常')
+            except Exception:
+                pass
+
 
     def renumber_entries(self):
         """重新编号输入框标签"""
@@ -377,6 +561,537 @@ class HeyGenGUI:
             self.avatar_var.set(info.get('avatar_id'))
         if info.get('voice_id') and not self.voice_var.get():
             self.voice_var.set(info.get('voice_id'))
+        # trigger quick validation if lists are loaded
+        if self._available_avatars or self._available_voices:
+            self.root.after(10, self.validate_avatar_voice)
+
+    def refresh_avatars_voices(self):
+        """在后台刷新 HeyGen 上可用的 avatars 和 voices 列表"""
+        def _bg():
+            try:
+                self._set_avail_status("正在获取…")
+                # log which key (masked) is being used for this request
+                try:
+                    k = getattr(self.generator, 'api_key', None)
+                    if k:
+                        ks = str(k)
+                        masked = ks[:4] + '...' + ks[-4:] if len(ks) > 8 else (ks[:2] + '****' + ks[-2:] if ks else '')
+                        self.log_status(f"使用 API Key（掩码）: {masked}")
+                    else:
+                        self.log_status("当前无 API Key，尝试使用环境变量")
+                except Exception:
+                    pass
+                # reload API key from environment in case user updated .env or env vars
+                # BUT do not overwrite a session-applied full key with a possibly masked/old env value.
+                import os
+                new_key = os.getenv('HEYGEN_API_KEY')
+                def _looks_masked(s):
+                    try:
+                        if not s:
+                            return True
+                        ss = str(s)
+                        return '...' in ss or '****' in ss
+                    except Exception:
+                        return True
+
+                if new_key:
+                    try:
+                        cur = getattr(self.generator, 'api_key', None)
+                        # only overwrite if current key is empty or looks masked/invalid
+                        if not cur or _looks_masked(cur):
+                            self.generator.api_key = new_key
+                        else:
+                            # keep session-applied key; log that we preserved it
+                            try:
+                                ks = str(cur)
+                                masked = ks[:4] + '...' + ks[-4:] if len(ks) > 8 else (ks[:2] + '****' + ks[-2:])
+                                self.log_status(f"保留已应用的 API Key（掩码）: {masked}")
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                avatars = []
+                voices = []
+                # fetch avatars with detailed error reporting
+                try:
+                    avatars = self.generator.list_avatars()
+                except Exception as e:
+                    avatars = []
+                    # try to extract HTTP details if available
+                    extra = ''
+                    try:
+                        import requests
+                        if isinstance(e, requests.exceptions.HTTPError) and getattr(e, 'response', None) is not None:
+                            resp = e.response
+                            extra = f" (status={resp.status_code} body={resp.text[:200]})"
+                    except Exception:
+                        pass
+                    msg = f"avatars 错误: {e}{extra}"
+                    self._set_avail_status(msg)
+                    self.log_status(msg)
+                    # if unauthorized, prompt for API key and retry once
+                    try:
+                        s = str(e).lower()
+                        if '401' in s or 'unauthor' in s:
+                            # prompt on main thread and wait (blocking) to avoid background-thread GUI calls
+                            applied = False
+                            try:
+                                applied = self._prompt_for_key_from_user_blocking(timeout=60)
+                            except Exception:
+                                applied = False
+                            if applied:
+                                try:
+                                    avatars = self.generator.list_avatars()
+                                    msg2 = f"avatars 重试成功，共 {len(avatars)} 项"
+                                    self.log_status(msg2)
+                                    self._set_avail_status(msg2)
+                                    try:
+                                        self._write_status_file({'last_action': 'refresh_avatars_success', 'avatars_count': len(avatars)})
+                                    except Exception:
+                                        pass
+                                except Exception as e2:
+                                    self.log_status(f"avatars 重试失败: {e2}")
+                    except Exception:
+                        pass
+                # fetch voices
+                try:
+                    voices = self.generator.list_voices()
+                except Exception as e:
+                    voices = []
+                    extra = ''
+                    try:
+                        import requests
+                        if isinstance(e, requests.exceptions.HTTPError) and getattr(e, 'response', None) is not None:
+                            resp = e.response
+                            extra = f" (status={resp.status_code} body={resp.text[:200]})"
+                    except Exception:
+                        pass
+                    msg = f"voices 错误: {e}{extra}"
+                    self._set_avail_status(msg)
+                    self.log_status(msg)
+                    try:
+                        s = str(e).lower()
+                        if '401' in s or 'unauthor' in s:
+                            applied = False
+                            try:
+                                applied = self._prompt_for_key_from_user_blocking(timeout=60)
+                            except Exception:
+                                applied = False
+                            if applied:
+                                try:
+                                    voices = self.generator.list_voices()
+                                    msg2 = f"voices 重试成功，共 {len(voices)} 项"
+                                    self.log_status(msg2)
+                                    self._set_avail_status(msg2)
+                                    try:
+                                        self._write_status_file({'last_action': 'refresh_voices_success', 'voices_count': len(voices)})
+                                    except Exception:
+                                        pass
+                                except Exception as e2:
+                                    self.log_status(f"voices 重试失败: {e2}")
+                    except Exception:
+                        pass
+
+                self._available_avatars = avatars or []
+                self._available_voices = voices or []
+
+                a_cnt = len(self._available_avatars)
+                v_cnt = len(self._available_voices)
+                status_msg = f"已加载 avatars={a_cnt} voices={v_cnt}"
+                self._set_avail_status(status_msg)
+                self.log_status(status_msg)
+
+                # after loading, validate current entries
+                self.root.after(10, self.validate_avatar_voice)
+            except Exception as e:
+                self._set_avail_status(f"获取失败: {e}")
+
+        t = threading.Thread(target=_bg, daemon=True)
+        t.start()
+
+    def _set_avail_status(self, text: str):
+        def _update():
+            self.avail_status_var.set(text)
+        self.root.after(0, _update)
+
+    def _write_status_file(self, data: dict):
+        """Write a small JSON status file to project root so external tools can detect GUI activity."""
+        try:
+            path = getattr(self, 'status_path', pathlib.Path(os.getcwd()) / '.heygen_gui_status.json')
+            existing = {}
+            try:
+                if path.exists():
+                    with open(path, 'r', encoding='utf-8') as f:
+                        existing = json.load(f)
+            except Exception:
+                existing = {}
+            existing.update(data)
+            existing['_updated_at'] = int(time.time())
+            # atomic write
+            tmp = path.with_suffix('.tmp')
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(existing, f, ensure_ascii=False, indent=2)
+            tmp.replace(path)
+        except Exception:
+            pass
+
+    def _append_status_record(self, video_id: str, video_url: str, local_path: str):
+        """Append a structured record about a successful download to .heygen_gui_status.json
+
+        Record shape: {video_id, video_url, local_path, size_bytes, timestamp}
+        Keep only the most recent 50 records.
+        """
+        try:
+            path = getattr(self, 'status_path', pathlib.Path(os.getcwd()) / '.heygen_gui_status.json')
+            existing = {}
+            try:
+                if path.exists():
+                    with open(path, 'r', encoding='utf-8') as f:
+                        existing = json.load(f)
+            except Exception:
+                existing = {}
+
+            recs = existing.get('recent_downloads') or []
+            try:
+                size = os.path.getsize(local_path) if local_path and os.path.exists(local_path) else None
+            except Exception:
+                size = None
+            rec = {
+                'video_id': video_id,
+                'video_url': video_url,
+                'local_path': local_path,
+                'size_bytes': size,
+                'timestamp': int(time.time())
+            }
+            recs.append(rec)
+            # keep only last N
+            history_len = getattr(self, 'status_history_len', 50)
+            existing['recent_downloads'] = recs[-history_len:]
+            existing['_updated_at'] = int(time.time())
+            # atomic write
+            tmp = path.with_suffix('.tmp')
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(existing, f, ensure_ascii=False, indent=2)
+            tmp.replace(path)
+        except Exception:
+            pass
+
+    def _reserve_seq_for_task(self, lang: str, chapter: int) -> int:
+        """Reserve a seq number for (lang, chapter) and persist it to status file.
+
+        Returns the reserved integer seq (starting from 1).
+        """
+        try:
+            # pick a candidate that's not present on disk and try to reserve it in DB
+            candidate = None
+            try:
+                candidate = int(self.generator.get_next_sequence(lang, chapter))
+            except Exception:
+                candidate = 1
+
+            # increment candidate until we can successfully reserve it in DB
+            while True:
+                # skip if file already exists on disk
+                try:
+                    fn = self.generator._format_filename(lang=lang, chapter=chapter, seq_num=candidate)
+                    if os.path.exists(fn):
+                        candidate += 1
+                        continue
+                except Exception:
+                    pass
+
+                # try to reserve specific seq in DB
+                try:
+                    ok = download_queue.reserve_specific_seq(lang, chapter, candidate)
+                    if ok:
+                        return candidate
+                    else:
+                        candidate += 1
+                        continue
+                except Exception:
+                    # fallback to DB auto-reserve
+                    try:
+                        got = download_queue.reserve_seq(lang, chapter)
+                        return int(got)
+                    except Exception:
+                        return candidate
+        except Exception:
+            return 1
+
+    def _unreserve_seq_for_task(self, lang: str, chapter: int, seq: int):
+        """Remove a previously reserved seq from status file (best-effort)."""
+        try:
+            try:
+                download_queue.unreserve_seq(lang, chapter, seq)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _gather_download_errors_tail(self, max_lines: int = 50) -> str:
+        """Search output_base_dir for download_errors.log files and return their tails aggregated."""
+        try:
+            out_base = getattr(self.generator, 'output_base_dir', 'videos') or 'videos'
+            root = pathlib.Path(out_base)
+            if not root.exists():
+                return ''
+            parts = []
+            for log in sorted(root.rglob('download_errors.log')):
+                try:
+                    # read last max_lines lines efficiently
+                    dq = deque(maxlen=max_lines)
+                    with open(log, 'r', encoding='utf-8', errors='ignore') as lf:
+                        for line in lf:
+                            dq.append(line.rstrip('\n'))
+                    if dq:
+                        parts.append(f'== {str(log)} (last {len(dq)} lines) ==')
+                        parts.extend(list(dq))
+                except Exception:
+                    continue
+            return '\n'.join(parts)
+        except Exception:
+            return ''
+
+    def apply_api_key_from_entry(self):
+        """Apply the raw API key typed into the entry. The entry may contain a masked form;
+        if the entry looks masked we will prompt for confirmation to paste raw key instead.
+        """
+        val = self.api_key_entry_var.get().strip()
+        if not val:
+            messagebox.showwarning("API Key", "请输入 API Key 或粘贴完整的 Key 后点击应用")
+            return
+        # If the value looks masked (contains ... or ****), ask user to paste raw key instead
+        if '...' in val or '****' in val:
+            if not messagebox.askyesno("确认", "看起来输入的是掩码，是否要粘贴完整的 API Key？(取消将把该掩码当作原始 key 应用)"):
+                return
+            # user confirmed, show a prompt to paste raw key
+            raw = simpledialog.askstring("粘贴 API Key", "请粘贴完整的 HEYGEN API KEY（将不会保存到磁盘，仅在本次会话生效）", show='*')
+            if not raw:
+                return
+            new_key = raw.strip()
+        else:
+            new_key = val
+
+        # set generator.api_key and show masked value
+        try:
+            self.generator.api_key = new_key
+            # update entry to masked form
+            def _mask(k):
+                if not k:
+                    return ''
+                k = str(k)
+                if len(k) <= 8:
+                    return k[:2] + '****' + k[-2:]
+                return k[:4] + '...' + k[-4:]
+            self.api_key_entry_var.set(_mask(new_key))
+            messagebox.showinfo("API Key", "已应用新的 API Key（仅当前会话）")
+            # log masked key for confirmation
+            try:
+                ks = str(new_key)
+                masked = ks[:4] + '...' + ks[-4:] if len(ks) > 8 else (ks[:2] + '****' + ks[-2:])
+                self.log_status(f"已应用 API Key（掩码）: {masked}")
+            except Exception:
+                pass
+            try:
+                self._write_status_file({'last_action': 'apply_key', 'masked_key': masked})
+            except Exception:
+                pass
+        except Exception as e:
+            messagebox.showerror("API Key", f"无法应用 API Key: {e}")
+
+    def _prompt_for_key_from_user(self) -> bool:
+        """弹出对话框请求用户粘贴完整 API Key；如果用户提供则应用并返回 True，否则返回 False"""
+        try:
+            raw = simpledialog.askstring("粘贴 API Key", "检测到 401 未授权，请粘贴有效的 HEYGEN API KEY（不会保存到磁盘）", show='*')
+            if not raw:
+                return False
+            self.generator.api_key = raw.strip()
+            # update entry masked
+            def _mask(k):
+                if not k:
+                    return ''
+                k = str(k)
+                if len(k) <= 8:
+                    return k[:2] + '****' + k[-2:]
+                return k[:4] + '...' + k[-4:]
+            self.api_key_entry_var.set(_mask(raw))
+            try:
+                ks = str(raw)
+                masked = ks[:4] + '...' + ks[-4:] if len(ks) > 8 else (ks[:2] + '****' + ks[-2:])
+                self.log_status(f"已应用 API Key（掩码）: {masked}")
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def _prompt_for_key_from_user_blocking(self, timeout: int = 60) -> bool:
+        """
+        从后台线程调用时使用：在主线程上弹出对话框并等待用户输入。
+
+        返回 True 表示用户粘贴并应用了 Key，False 表示用户取消或超时。
+        """
+        import threading
+
+        evt = threading.Event()
+        result = {"applied": False}
+
+        def _ask():
+            try:
+                raw = simpledialog.askstring("粘贴 API Key", "检测到 401 未授权，请粘贴有效的 HEYGEN API KEY（不会保存到磁盘）", show='*')
+                if raw:
+                    self.generator.api_key = raw.strip()
+                    # update entry masked on main thread
+                    def _mask(k):
+                        if not k:
+                            return ''
+                        k = str(k)
+                        if len(k) <= 8:
+                            return k[:2] + '****' + k[-2:]
+                        return k[:4] + '...' + k[-4:]
+                    self.api_key_entry_var.set(_mask(raw))
+                    try:
+                        ks = str(raw)
+                        masked = ks[:4] + '...' + ks[-4:] if len(ks) > 8 else (ks[:2] + '****' + ks[-2:])
+                        self.log_status(f"已应用 API Key（掩码）: {masked}")
+                    except Exception:
+                        pass
+                    result['applied'] = True
+            finally:
+                evt.set()
+
+        # schedule the dialog to run on the main thread
+        try:
+            self.root.after(0, _ask)
+        except Exception:
+            # fallback to direct call (best-effort)
+            try:
+                _ask()
+            except Exception:
+                return False
+
+        # wait for user to respond or timeout
+        notified = evt.wait(timeout)
+        return result.get('applied', False) if notified else False
+
+    def paste_key_from_clipboard_and_apply(self):
+        """从系统剪贴板读取完整 Key 并应用到当前会话（不写磁盘）。"""
+        try:
+            raw = None
+            try:
+                raw = self.root.clipboard_get()
+            except Exception:
+                messagebox.showwarning("粘贴失败", "无法从剪贴板读取内容，请确认剪贴板有 Key。")
+                return
+            if not raw:
+                messagebox.showwarning("API Key", "剪贴板为空，请复制完整的 HEYGEN API Key 后重试。")
+                return
+            new_key = raw.strip()
+            # apply directly
+            try:
+                self.generator.api_key = new_key
+                def _mask(k):
+                    if not k:
+                        return ''
+                    k = str(k)
+                    if len(k) <= 8:
+                        return k[:2] + '****' + k[-2:]
+                    return k[:4] + '...' + k[-4:]
+                self.api_key_entry_var.set(_mask(new_key))
+                messagebox.showinfo("API Key", "已从剪贴板应用 API Key（仅当前会话）")
+                try:
+                    ks = str(new_key)
+                    masked = ks[:4] + '...' + ks[-4:] if len(ks) > 8 else (ks[:2] + '****' + ks[-2:])
+                    self.log_status(f"已应用 API Key（掩码）: {masked}")
+                except Exception:
+                    pass
+                try:
+                    self._write_status_file({'last_action': 'paste_apply_key', 'masked_key': _mask(new_key)})
+                except Exception:
+                    pass
+            except Exception as e:
+                messagebox.showerror("API Key", f"无法应用剪贴板中的 Key: {e}")
+        except Exception as e:
+            messagebox.showerror("错误", f"粘贴并应用失败: {e}")
+
+    def save_key_to_envfile(self):
+        """把当前会话的完整 API Key 持久化写入项目根的 .env.heygen（会提示确认）。"""
+        try:
+            # try to obtain the raw key from generator
+            key = getattr(self.generator, 'api_key', None)
+            # if key looks masked or empty, prompt for raw key
+            need_prompt = False
+            if not key:
+                need_prompt = True
+            else:
+                ks = str(key)
+                if '...' in ks or '****' in ks:
+                    need_prompt = True
+
+            if need_prompt:
+                raw = simpledialog.askstring("保存 Key", "请输入要保存到 .env.heygen 的完整 HEYGEN API KEY（不会回显）", show='*')
+                if not raw:
+                    return
+                key = raw.strip()
+
+            # confirm with user
+            if not messagebox.askyesno("确认保存", f"将把当前 Key 写入项目文件 .env.heygen\n\n请确认不要把此文件提交到远端仓库。\n\n是否继续？"):
+                return
+
+            import os
+            from pathlib import Path
+            p = Path(os.getcwd()) / '.env.heygen'
+            with open(p, 'w', encoding='utf-8') as f:
+                f.write(f"HEYGEN_API_KEY='{key}'\n")
+            try:
+                # restrict permissions
+                os.chmod(p, 0o600)
+            except Exception:
+                pass
+            messagebox.showinfo("保存成功", f"已将 HEYGEN_API_KEY 写入 {p}\n请重启 GUI 以确保从文件加载（或点击应用 Key 并刷新）。")
+            try:
+                masked = (str(key)[:4] + '...' + str(key)[-4:]) if len(str(key)) > 8 else (str(key)[:2] + '****' + str(key)[-2:])
+                self._write_status_file({'last_action': 'save_env', 'masked_key': masked})
+            except Exception:
+                pass
+        except Exception as e:
+            messagebox.showerror("保存失败", f"写入 .env.heygen 失败: {e}")
+
+    def validate_avatar_voice(self):
+        """校验 avatar_id 和 voice_id 是否在已加载的列表中，更新状态框提示"""
+        av = self.avatar_var.get().strip() if self.avatar_var.get() else ""
+        vv = self.voice_var.get().strip() if self.voice_var.get() else ""
+        msgs = []
+        ok = True
+        if av:
+            if not any(a.get('id') == av for a in self._available_avatars):
+                msgs.append(f"avatar_id 未知: {av}")
+                ok = False
+            else:
+                # find name
+                name = next((a.get('name') for a in self._available_avatars if a.get('id') == av), None)
+                msgs.append(f"avatar: {name or av}")
+        else:
+            msgs.append("avatar: 未设置")
+
+        if vv:
+            if not any(v.get('id') == vv for v in self._available_voices):
+                msgs.append(f"voice_id 未知: {vv}")
+                ok = False
+            else:
+                name = next((v.get('name') for v in self._available_voices if v.get('id') == vv), None)
+                msgs.append(f"voice: {name or vv}")
+        else:
+            msgs.append("voice: 未设置")
+
+        status = " | ".join(msgs)
+        if ok:
+            status = "✓ " + status
+        else:
+            status = "✗ " + status
+
+        self._set_avail_status(status)
 
     def _safe_set_progress(self, value):
         """线程安全地设置进度条"""
@@ -398,6 +1113,45 @@ class HeyGenGUI:
             self.status_text.see(tk.END)
             self.status_text.config(state=tk.DISABLED)
         self.root.after(0, update_text)
+
+    def copy_status_to_clipboard(self):
+        """将状态框内的全部文本复制到系统剪贴板"""
+        try:
+            self.status_text.config(state=tk.NORMAL)
+            body = self.status_text.get(1.0, tk.END).strip()
+            header = self.avail_status_var.get() if getattr(self, 'avail_status_var', None) else ''
+            if header:
+                text = header + '\n' + body
+            else:
+                text = body
+            self.status_text.config(state=tk.DISABLED)
+            if not text:
+                messagebox.showinfo("复制状态", "没有状态文本可复制")
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            messagebox.showinfo("复制状态", "已复制状态文本到剪贴板")
+        except Exception as e:
+            messagebox.showerror("复制失败", f"无法复制状态: {e}")
+
+    def _on_status_right_click(self, event):
+        try:
+            menu = tk.Menu(self.root, tearoff=0)
+            menu.add_command(label="复制全部", command=self.copy_status_to_clipboard)
+            menu.add_separator()
+            menu.add_command(label="清空", command=lambda: self._clear_status_text())
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _clear_status_text(self):
+        try:
+            self.status_text.config(state=tk.NORMAL)
+            self.status_text.delete(1.0, tk.END)
+            self.status_text.config(state=tk.DISABLED)
+            self._set_avail_status("未加载")
+        except Exception:
+            pass
 
     def clear_form(self):
         """清除表单"""
@@ -488,6 +1242,18 @@ class HeyGenGUI:
             except json.JSONDecodeError as e:
                 messagebox.showerror("错误", f"JSON格式错误: {e}")
                 return
+
+        # 在开始前把界面上选择的输出目录应用到 generator，确保下载保存到用户期望的位置
+        try:
+            out_dir = self.output_dir_var.get().strip() if hasattr(self, 'output_dir_var') else None
+            if out_dir:
+                # apply to generator and ensure directory exists
+                self.generator.set_output_directory(out_dir)
+                import os
+                os.makedirs(self.generator.output_base_dir, exist_ok=True)
+        except Exception:
+            # 不要因为输出目录的问题阻塞生成，记录到状态并继续
+            self.log_status("⚠️ 无法设置输出目录，使用默认目录")
 
         # 禁用生成按钮
         self.generate_btn.config(state=tk.DISABLED)
@@ -665,6 +1431,58 @@ class HeyGenGUI:
             if self.voice_var.get():
                 task["voice_id"] = self.voice_var.get()
 
+            # Determine sequence number per chapter (默认从1开始)，允许用户后期干涉
+            try:
+                # If user set a manual seq for this input, prefer it
+                seq = None
+                try:
+                    if i < len(self.input_manual_seq) and self.input_manual_seq[i]:
+                        seq = int(self.input_manual_seq[i])
+                        # ensure it's persisted (in case user set it just now)
+                        try:
+                            path = getattr(self, 'status_path', pathlib.Path(os.getcwd()) / '.heygen_gui_status.json')
+                            existing = {}
+                            if path.exists():
+                                try:
+                                    with open(path, 'r', encoding='utf-8') as f:
+                                        existing = json.load(f)
+                                except Exception:
+                                    existing = {}
+                            allocated = existing.get('allocated_seqs', {}) or {}
+                            key = f"{lang}:{task['chapter']}"
+                            cur = set(allocated.get(key) or [])
+                            cur.add(seq)
+                            allocated[key] = sorted(list(cur))
+                            existing['allocated_seqs'] = allocated
+                            existing['_updated_at'] = int(time.time())
+                            tmp = path.with_suffix('.tmp')
+                            with open(tmp, 'w', encoding='utf-8') as tf:
+                                json.dump(existing, tf, ensure_ascii=False, indent=2)
+                            tmp.replace(path)
+                        except Exception:
+                            pass
+                except Exception:
+                    seq = None
+
+                # otherwise reserve normally
+                if seq is None:
+                    try:
+                        seq = self._reserve_seq_for_task(lang, task["chapter"])
+                    except Exception:
+                        seq = None
+
+                # if we have a GUI seq label for this input, update it
+                try:
+                    if seq is not None and i < len(self.input_seq_labels):
+                        lbl = self.input_seq_labels[i]
+                        lbl.config(text=f"编号: {int(seq):03d}")
+                except Exception:
+                    pass
+                if seq is not None:
+                    task['_seq'] = int(seq)
+            except Exception:
+                pass
+
             tasks.append((i, task))
 
         # 执行并发任务，使用 batch_mod.process_task
@@ -710,8 +1528,17 @@ class HeyGenGUI:
                     res = future.result()
                     if res.get("success"):
                         progress_vars[idx].set(100)
-                        file_or_url = res.get('filename') or res.get('video_url')
-                        self.log_status(f"✅ 视频 {idx+1} 完成: {file_or_url}")
+                        # Prefer local filename when available, fall back to remote URL
+                        local_path = res.get('filename')
+                        remote_url = res.get('video_url')
+                        if local_path:
+                            display = f"本地已保存为: {local_path} (远程: {remote_url})" if remote_url else f"本地已保存为: {local_path}"
+                            file_or_url = local_path
+                        else:
+                            display = f"远程地址: {remote_url}"
+                            file_or_url = remote_url
+                        self.log_status(f"✅ 视频 {idx+1} 完成: {display}")
+
                         # enable open button
                         def make_open(path, download_flag):
                             def _open():
@@ -741,10 +1568,26 @@ class HeyGenGUI:
 
                         with lock:
                             results.append({"index": idx, "success": True, "result": res})
+                        # record structured status for automation
+                        try:
+                            vid = res.get('video_id') or None
+                            if local_path:
+                                self._append_status_record(video_id=vid, video_url=remote_url, local_path=local_path)
+                        except Exception:
+                            pass
                     else:
                         progress_vars[idx].set(0)
                         err_text = res.get('error') or ''
                         self.log_status(f"❌ 视频 {idx+1} 失败: {err_text}")
+                        # append recent download_errors.log tail to status area for easier debugging
+                        try:
+                            tail = self._gather_download_errors_tail(max_lines=20)
+                            if tail:
+                                self.log_status("--- 下载错误日志（最近片段） ---")
+                                for line in tail.split('\n'):
+                                    self.log_status(line)
+                        except Exception:
+                            pass
                         # 尝试从错误文本中解析 code 并显示友好建议
                         try:
                             import re
@@ -874,6 +1717,227 @@ class HeyGenGUI:
 
         except Exception as e:
             messagebox.showerror("错误", f"获取视频列表失败: {str(e)}")
+
+    # ------------------ 队列监控方法（列出/取消/重试） ------------------
+    def open_queue_monitor(self):
+        """打开队列监控窗口：列出队列任务并提供取消/重试功能"""
+        if hasattr(self, '_queue_win') and getattr(self, '_queue_win', None) and self._queue_win.winfo_exists():
+            try:
+                self._queue_win.lift()
+                return
+            except Exception:
+                pass
+
+        self._queue_win = tk.Toplevel(self.root)
+        self._queue_win.title('下载队列监控')
+        self._queue_win.geometry('900x420')
+
+        cols = ('id', 'status', 'video_id', 'video_url', 'local_path', 'attempts', 'max_attempts', 'last_error')
+        tree = ttk.Treeview(self._queue_win, columns=cols, show='headings')
+        for c in cols:
+            tree.heading(c, text=c)
+            # make URL/path/error wider
+            if c in ('video_url', 'local_path', 'last_error'):
+                tree.column(c, width=280, anchor=tk.W)
+            else:
+                tree.column(c, width=80, anchor=tk.W)
+        tree.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+        self._queue_tree = tree
+
+        btn_frame = ttk.Frame(self._queue_win)
+        btn_frame.pack(fill=tk.X, padx=6, pady=(0,6))
+        ttk.Button(btn_frame, text='刷新', command=self._refresh_queue_view).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_frame, text='取消选中', command=self._on_queue_cancel).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_frame, text='重试选中', command=self._on_queue_retry).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_frame, text='重试所有失败', command=self._on_retry_all_failed).pack(side=tk.RIGHT, padx=4)
+
+        # auto-refresh controls
+        auto_frame = ttk.Frame(self._queue_win)
+        auto_frame.pack(fill=tk.X, padx=6, pady=(0,6))
+        self._auto_refresh_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(auto_frame, text='自动刷新', variable=self._auto_refresh_var, command=self._on_toggle_auto_refresh).pack(side=tk.LEFT)
+        ttk.Label(auto_frame, text='频率:').pack(side=tk.LEFT, padx=(8,0))
+        self._auto_freq_var = tk.StringVar(value='5')
+        freq_combo = ttk.Combobox(auto_frame, textvariable=self._auto_freq_var, values=['5','10','30','60'], width=4, state='readonly')
+        freq_combo.pack(side=tk.LEFT, padx=(2,4))
+
+        # recent downloads summary area
+        summary_frame = ttk.LabelFrame(self._queue_win, text='最近下载摘要', padding=6)
+        summary_frame.pack(fill=tk.BOTH, padx=6, pady=(0,6))
+        self._recent_text = tk.Text(summary_frame, height=6, wrap=tk.WORD)
+        self._recent_text.pack(fill=tk.BOTH, expand=True)
+        ttk.Button(summary_frame, text='刷新摘要', command=self._refresh_recent_downloads).pack(side=tk.RIGHT, pady=(4,0))
+
+        self._refresh_queue_view()
+        self._refresh_recent_downloads()
+
+        # If auto-refresh enabled, schedule periodic refresh
+        self._auto_refresh_job = None
+
+    def _refresh_queue_view(self):
+        try:
+            tasks = download_queue.list_tasks(1000)
+        except Exception as e:
+            messagebox.showerror('队列错误', f'无法读取队列：{e}')
+            return
+
+        tree = getattr(self, '_queue_tree', None)
+        if tree is None:
+            return
+        for r in tree.get_children():
+            tree.delete(r)
+
+        for t in tasks:
+            tree.insert('', tk.END, values=(t['id'], t['status'], t.get('video_id') or '', t['video_url'], t['local_path'], t['attempts'], t['max_attempts'], t.get('last_error') or ''))
+
+    def _refresh_recent_downloads(self):
+        try:
+            path = getattr(self, 'status_path', pathlib.Path(os.getcwd()) / '.heygen_gui_status.json')
+            existing = {}
+            if path.exists():
+                try:
+                    with open(path, 'r', encoding='utf-8') as f:
+                        existing = json.load(f)
+                except Exception:
+                    existing = {}
+            recs = existing.get('recent_downloads') or []
+            txt = []
+            for r in recs[-20:]:
+                ts = r.get('timestamp')
+                tstr = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts)) if ts else ''
+                txt.append(f"{tstr} | {os.path.basename(r.get('local_path') or '')} | {r.get('size_bytes') or ''} bytes | {r.get('local_path')}")
+            body = '\n'.join(txt)
+            try:
+                self._recent_text.config(state=tk.NORMAL)
+                self._recent_text.delete(1.0, tk.END)
+                self._recent_text.insert(tk.END, body)
+                self._recent_text.config(state=tk.DISABLED)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _on_toggle_auto_refresh(self):
+        # start or stop scheduled auto-refresh
+        try:
+            if getattr(self, '_auto_refresh_var', None) and self._auto_refresh_var.get():
+                # schedule
+                self._schedule_auto_refresh()
+            else:
+                # cancel
+                if getattr(self, '_auto_refresh_job', None):
+                    try:
+                        self._queue_win.after_cancel(self._auto_refresh_job)
+                    except Exception:
+                        pass
+                    self._auto_refresh_job = None
+        except Exception:
+            pass
+
+    def _schedule_auto_refresh(self):
+        # schedule next refresh based on _auto_freq_var
+        try:
+            sec = int(getattr(self, '_auto_freq_var', tk.StringVar(value='5')).get())
+        except Exception:
+            sec = 5
+        # perform refresh now
+        try:
+            self._refresh_queue_view()
+            self._refresh_recent_downloads()
+        except Exception:
+            pass
+        # schedule next
+        try:
+            if getattr(self, '_queue_win', None) and getattr(self, '_auto_refresh_var', None) and self._auto_refresh_var.get():
+                self._auto_refresh_job = self._queue_win.after(sec * 1000, self._schedule_auto_refresh)
+        except Exception:
+            pass
+
+    def _get_selected_task_ids(self):
+        tree = getattr(self, '_queue_tree', None)
+        if not tree:
+            return []
+        sels = tree.selection()
+        ids = []
+        for s in sels:
+            vals = tree.item(s, 'values')
+            if vals:
+                try:
+                    ids.append(int(vals[0]))
+                except Exception:
+                    pass
+        return ids
+
+    def _on_queue_cancel(self):
+        ids = self._get_selected_task_ids()
+        if not ids:
+            messagebox.showinfo('取消', '请先选择要取消的任务')
+            return
+        # fetch tasks once to map ids -> local_path
+        try:
+            tasks = download_queue.list_tasks(10000)
+            task_map = {t['id']: t for t in tasks}
+        except Exception:
+            task_map = {}
+
+        for tid in ids:
+            try:
+                # attempt to unreserve seq based on local_path if present
+                t = task_map.get(tid)
+                if t:
+                    lp = t.get('local_path') or ''
+                    # try parse basename pattern ai-<langcode>-<chapter>-vNNN.mp4
+                    try:
+                        import re
+                        import os as _os
+                        bn = _os.path.basename(lp or '')
+                        m = re.match(r"^ai-([a-zA-Z0-9]+)-(\d+)-v(\d{3})\.mp4$", bn)
+                        if m:
+                            lang_code = m.group(1)
+                            chapter_i = int(m.group(2))
+                            seq_i = int(m.group(3))
+                            reverse_map = {"cn": "zh", "en": "en", "jp": "ja", "ko": "ko"}
+                            lang = reverse_map.get(lang_code, lang_code)
+                            try:
+                                self._unreserve_seq_for_task(lang, chapter_i, seq_i)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                download_queue.cancel_task(tid)
+            except Exception as e:
+                messagebox.showwarning('取消失败', f'任务 {tid} 取消失败: {e}')
+        self._refresh_queue_view()
+
+    def _on_queue_retry(self):
+        ids = self._get_selected_task_ids()
+        if not ids:
+            messagebox.showinfo('重试', '请先选择要重试的任务')
+            return
+        for tid in ids:
+            try:
+                download_queue.retry_task(tid)
+            except Exception as e:
+                messagebox.showwarning('重试失败', f'任务 {tid} 重试失败: {e}')
+        self._refresh_queue_view()
+
+    def _on_retry_all_failed(self):
+        try:
+            tasks = download_queue.list_tasks(1000)
+        except Exception as e:
+            messagebox.showerror('队列错误', f'无法读取队列：{e}')
+            return
+        failed = [t['id'] for t in tasks if t['status'] == 'failed']
+        if not failed:
+            messagebox.showinfo('无任务', '没有失败的任务')
+            return
+        for tid in failed:
+            try:
+                download_queue.retry_task(tid)
+            except Exception as e:
+                print(f'retry {tid} failed: {e}')
+        self._refresh_queue_view()
 
 def main():
     root = tk.Tk()

@@ -220,7 +220,40 @@ def process_task(generator: LocalHeyGenVideoGenerator, task: Dict[str, Any], dow
 
                 video_url = generator._poll_status(video_id=video_id, timeout_seconds=timeout_seconds, progress_callback=progress_callback)
                 if download:
-                    filename = generator._format_filename(lang=lang, chapter=chapter)
+                    # request generator to pick unique filename within target chapter dir
+                    try:
+                        setattr(generator, '_ensure_unique_next', True)
+                    except Exception:
+                        pass
+                        # Prefer explicit sequence number if provided by caller (to preserve input order)
+                        seq = task.get('_seq') if isinstance(task.get('_seq'), int) else None
+                        if seq is not None:
+                            filename = generator._format_filename(lang=lang, chapter=chapter, seq_num=seq)
+                        else:
+                            # legacy behavior: ask generator to compute next unique
+                            filename = generator._format_filename(lang=lang, chapter=chapter)
+
+                    # If user configured to use worker, enqueue persistent download task
+                    use_worker = os.getenv('HEYGEN_USE_WORKER', '0').strip() == '1'
+                    if use_worker:
+                        try:
+                            from download_queue import enqueue
+                            qid = enqueue(video_url=video_url, local_path=filename, video_id=video_id)
+                            if logger:
+                                logger.info(f"Enqueued download task {qid} -> {filename}")
+                            result.update({"success": True, "video_id": video_id, "video_url": video_url, "filename": filename, 'queue_id': qid})
+                            if progress_callback:
+                                try:
+                                    progress_callback('completed', 100, f"Enqueued download: {filename} (task {qid})")
+                                except Exception:
+                                    pass
+                            return result
+                        except Exception as e:
+                            # fall back to immediate download
+                            if logger:
+                                logger.warning(f"Failed to enqueue download, falling back to immediate download: {e}")
+
+                    # immediate download path
                     generator._download_video(video_url, filename, progress_callback=progress_callback)
                     if logger:
                         logger.info(f"Downloaded video to {filename}")

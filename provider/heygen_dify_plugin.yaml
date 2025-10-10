@@ -12,4 +12,4 @@ tools:
   - tools/heygen_dify_plugin.yaml
 extra:
   python:
-    source: provider/heygen_dify_plugin.py
+    source: provider_files/heygen_dify_plugin.py
