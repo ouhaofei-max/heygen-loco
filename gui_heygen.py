@@ -33,14 +33,11 @@ class HeyGenGUI:
         self.root.title("HeyGen 视频生成器")
         self.root.geometry("600x600")
         self.root.resizable(True, True)
-
         # 获取API密钥（在创建widgets之前确保 generator 可用）
-        self.api_key = os.getenv('HEYGEN_API_KEY')
-        if not self.api_key:
-            messagebox.showerror("错误", "未找到API密钥！请检查.env.heygen文件。")
-            root.quit()
-            return
-
+    # 从环境获取 API Key（本地请在 .env.heygen 或环境变量中设置 HEYGEN_API_KEY）
+    # 不在代码中存放或回退任何真实密钥以避免泄露。
+    self.api_key = os.getenv('HEYGEN_API_KEY') or ''
+        # 不要因为没有 env 文件就退出，直接将默认 key 应用到 generator（用户可随时覆盖）
         self.generator = LocalHeyGenVideoGenerator(self.api_key)
 
     # determine API plan from environment (default to 'free')
@@ -99,11 +96,7 @@ class HeyGenGUI:
                                font=("Arial", 16, "bold"))
         title_label.grid(row=0, column=0, columnspan=2, pady=(0, 10))
 
-        # 警告信息
-        warning_label = ttk.Label(self.main_frame,
-                                 text="⚠️ 注意：当前模板不支持动态输入，仅用于测试API连接",
-                                 foreground="red")
-        warning_label.grid(row=1, column=0, columnspan=2, pady=(0, 10))
+    # 警告信息 已移除
 
                 # 输入模式选择
         mode_frame = ttk.LabelFrame(self.main_frame, text="输入模式", padding="5")
@@ -178,15 +171,41 @@ class HeyGenGUI:
         self.template_entry = ttk.Entry(self.main_frame, textvariable=self.template_var, width=50)
         self.template_entry.grid(row=7, column=1, sticky=(tk.W, tk.E), pady=5, padx=(10, 0))
 
-        # API Key 输入（可覆盖环境变量，避免 401）
-        ttk.Label(self.main_frame, text="API Key:").grid(row=7, column=2, sticky=tk.W, pady=5, padx=(10,0))
+        # API Key 可折叠区域（默认折叠）
+        self.api_collapsed = True
+        def _toggle_api_collapse():
+            self.api_collapsed = not self.api_collapsed
+            if self.api_collapsed:
+                # hide details
+                api_details_frame.grid_forget()
+                collapse_btn.config(text="展开 API Key")
+            else:
+                api_details_frame.grid(row=1, column=0, sticky=(tk.W, tk.E), pady=5)
+                collapse_btn.config(text="收起 API Key")
+
+        apiwrap = ttk.Frame(self.main_frame)
+        apiwrap.grid(row=8, column=1, columnspan=2, sticky=(tk.W, tk.E), pady=5)
+        collapse_btn = ttk.Button(apiwrap, text="展开 API Key", width=12, command=_toggle_api_collapse)
+        collapse_btn.grid(row=0, column=0, sticky=tk.W, padx=(0,6))
+
+        api_details_frame = ttk.Frame(apiwrap)
+        # initially collapsed: do not grid api_details_frame until expanded
+
+        # 精简版 API Key 控件：放在紧凑的一行，按钮下方显示详细控件
+        api_frame = ttk.Frame(api_details_frame)
+        api_frame.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=5)
+        api_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(api_frame, text="API Key:").grid(row=0, column=0, sticky=tk.W, padx=(0,6))
         self.api_key_entry_var = tk.StringVar()
-        # 初始填充掩码
         try:
             import os
             raw = os.getenv('HEYGEN_API_KEY') or self.generator.api_key or ''
         except Exception:
             raw = ''
+        # 存储未掩码的原始 key（仅内存）
+        self._raw_api_key = raw
+        self.api_key_shown = False
         def _mask(k):
             if not k:
                 return ''
@@ -194,18 +213,35 @@ class HeyGenGUI:
             if len(k) <= 8:
                 return k[:2] + '****' + k[-2:]
             return k[:4] + '...' + k[-4:]
-        self.api_key_entry_var.set(_mask(raw))
-        self.api_key_entry = ttk.Entry(self.main_frame, textvariable=self.api_key_entry_var, width=36)
-        self.api_key_entry.grid(row=7, column=3, sticky=(tk.W, tk.E), pady=5, padx=(5, 0))
-        ttk.Button(self.main_frame, text="应用 Key", command=self.apply_api_key_from_entry).grid(row=7, column=4, sticky=tk.W, padx=(5,0))
-        # 新增：从剪贴板粘贴完整 Key 并应用
-        ttk.Button(self.main_frame, text="粘贴并应用", command=lambda: self.paste_key_from_clipboard_and_apply()).grid(row=7, column=5, sticky=tk.W, padx=(5,0))
-        # 新增：保存当前 Key 到 .env.heygen（会提示确认）
-        ttk.Button(self.main_frame, text="保存到 .env", command=lambda: self.save_key_to_envfile()).grid(row=7, column=6, sticky=tk.W, padx=(5,0))
+        self.api_key_entry_var.set(_mask(self._raw_api_key))
+
+        # 更紧凑的 Entry（指定宽度）
+        self.api_key_entry = ttk.Entry(api_frame, textvariable=self.api_key_entry_var, width=34)
+        self.api_key_entry.grid(row=0, column=1, sticky=(tk.W, tk.E))
+
+        # 小尺寸按钮组（使用 grid，不混用 pack）
+        btn_frame = ttk.Frame(api_frame)
+        btn_frame.grid(row=0, column=2, sticky=tk.E, padx=(6,0))
+        self.show_btn = ttk.Button(btn_frame, text="显示", width=6, command=lambda: self.toggle_api_key_visibility())
+        self.show_btn.grid(row=0, column=0, padx=(0,4))
+        ttk.Button(btn_frame, text="应用", width=6, command=self.apply_api_key_from_entry).grid(row=0, column=1, padx=(0,4))
+        ttk.Button(btn_frame, text="粘贴", width=6, command=lambda: self.paste_key_from_clipboard_and_apply()).grid(row=0, column=2, padx=(0,4))
+        ttk.Button(btn_frame, text="保存", width=6, command=lambda: self.save_key_to_envfile()).grid(row=0, column=3)
+
+        # ensure collapse state reflects initial setting
+        if self.api_collapsed:
+            # keep details hidden (do not grid)
+            try:
+                api_details_frame.grid_forget()
+            except Exception:
+                pass
+        else:
+            # place details just below the collapse button inside apiwrap
+            api_details_frame.grid(row=1, column=0, sticky=(tk.W, tk.E), pady=5)
 
         # 预设 / avatar / voice / 并发 / 下载 控件
         options_frame = ttk.Frame(self.main_frame)
-        options_frame.grid(row=8, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
+        options_frame.grid(row=9, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
 
         # preset
         self.preset_var = tk.StringVar(value="(none)")
@@ -261,7 +297,7 @@ class HeyGenGUI:
 
         # 按钮框架
         button_frame = ttk.Frame(self.main_frame)
-        button_frame.grid(row=9, column=0, columnspan=2, pady=20)
+        button_frame.grid(row=10, column=0, columnspan=2, pady=20)
 
         # 生成按钮
         self.generate_btn = ttk.Button(button_frame, text="开始生成视频",
@@ -285,8 +321,8 @@ class HeyGenGUI:
 
         # 状态显示区域
         self.status_frame = ttk.LabelFrame(self.main_frame, text="状态信息", padding="10")
-        self.status_frame.grid(row=10, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(10, 0))
-        self.main_frame.rowconfigure(10, weight=1)
+        self.status_frame.grid(row=11, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(10, 0))
+        self.main_frame.rowconfigure(11, weight=1)
         self.status_frame.columnconfigure(0, weight=1)
         self.status_frame.rowconfigure(0, weight=1)
 
@@ -305,7 +341,7 @@ class HeyGenGUI:
         self.progress_var = tk.DoubleVar()
         self.progress_bar = ttk.Progressbar(self.main_frame, variable=self.progress_var,
                                            maximum=100, mode='determinate')
-        self.progress_bar.grid(row=11, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 0))
+        self.progress_bar.grid(row=12, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 0))
 
         # 批量进度条区域（默认隐藏）
         self.batch_progress_frame = ttk.LabelFrame(self.main_frame, text="批量生成进度", padding="10")
@@ -556,13 +592,57 @@ class HeyGenGUI:
         info = self.PRESET_MAP.get(preset)
         if not info:
             return
-        # 仅在输入框为空时填充，允许用户覆盖
-        if info.get('avatar_id') and not self.avatar_var.get():
-            self.avatar_var.set(info.get('avatar_id'))
-        if info.get('voice_id') and not self.voice_var.get():
-            self.voice_var.set(info.get('voice_id'))
-        # trigger quick validation if lists are loaded
-        if self._available_avatars or self._available_voices:
+        # 填充 avatar_id / voice_id：默认覆盖当前值（记录覆盖以便用户知晓）
+        try:
+            if info.get('avatar_id'):
+                prev = (self.avatar_var.get() or '').strip()
+                if prev and prev != info.get('avatar_id'):
+                    try:
+                        self.log_status(f"预设 {preset} 覆盖 avatar_id: {prev} -> {info.get('avatar_id')}")
+                    except Exception:
+                        pass
+                self.avatar_var.set(info.get('avatar_id'))
+            if info.get('voice_id'):
+                prevv = (self.voice_var.get() or '').strip()
+                if prevv and prevv != info.get('voice_id'):
+                    try:
+                        self.log_status(f"预设 {preset} 覆盖 voice_id: {prevv} -> {info.get('voice_id')}")
+                    except Exception:
+                        pass
+                self.voice_var.set(info.get('voice_id'))
+        except Exception:
+            # best-effort: fallback to previous fill behavior
+            if info.get('avatar_id') and not self.avatar_var.get():
+                self.avatar_var.set(info.get('avatar_id'))
+            if info.get('voice_id') and not self.voice_var.get():
+                self.voice_var.set(info.get('voice_id'))
+        # if we don't have avatars/voices loaded yet, trigger a refresh and retry applying the preset once
+        if not (self._available_avatars and self._available_voices):
+            # refresh in background and then validate/apply once loaded
+            def _after_refresh_check(attempts_left=1):
+                # run after a short delay to allow background refresh to populate lists
+                def _check():
+                    if self._available_avatars and self._available_voices:
+                        try:
+                            self.validate_avatar_voice()
+                        except Exception:
+                            pass
+                    else:
+                        if attempts_left > 0:
+                            # try one more time after triggering refresh
+                            try:
+                                self.refresh_avatars_voices()
+                            except Exception:
+                                pass
+                            self.root.after(1500, lambda: _after_refresh_check(attempts_left-1))
+                self.root.after(200, _check)
+            # trigger initial refresh
+            try:
+                self.refresh_avatars_voices()
+            except Exception:
+                pass
+            _after_refresh_check(attempts_left=1)
+        else:
             self.root.after(10, self.validate_avatar_voice)
 
     def refresh_avatars_voices(self):
@@ -857,39 +937,42 @@ class HeyGenGUI:
         """Apply the raw API key typed into the entry. The entry may contain a masked form;
         if the entry looks masked we will prompt for confirmation to paste raw key instead.
         """
-        val = self.api_key_entry_var.get().strip()
-        if not val:
+        # prefer using raw stored key if present, otherwise read entry
+        # prefer using raw stored key if present, otherwise read entry
+        entry_val = self.api_key_entry_var.get().strip()
+        # if user toggled to show, the entry may contain raw key; otherwise it may contain masked text
+        new_key = None
+        if self.api_key_shown and entry_val:
+            new_key = entry_val
+        elif self._raw_api_key:
+            # prefer the raw in-memory key
+            new_key = self._raw_api_key
+        else:
+            # if entry contains an apparent raw (no mask markers) use it
+            if entry_val and '...' not in entry_val and '****' not in entry_val:
+                new_key = entry_val
+        if not new_key:
             messagebox.showwarning("API Key", "请输入 API Key 或粘贴完整的 Key 后点击应用")
             return
-        # If the value looks masked (contains ... or ****), ask user to paste raw key instead
-        if '...' in val or '****' in val:
-            if not messagebox.askyesno("确认", "看起来输入的是掩码，是否要粘贴完整的 API Key？(取消将把该掩码当作原始 key 应用)"):
-                return
-            # user confirmed, show a prompt to paste raw key
-            raw = simpledialog.askstring("粘贴 API Key", "请粘贴完整的 HEYGEN API KEY（将不会保存到磁盘，仅在本次会话生效）", show='*')
-            if not raw:
-                return
-            new_key = raw.strip()
-        else:
-            new_key = val
-
-        # set generator.api_key and show masked value
+        # refuse multi-line inputs (user may have accidentally pasted status text)
         try:
+            if '\n' in new_key or '\r' in new_key or len(str(new_key).splitlines()) > 1:
+                messagebox.showerror('API Key', '检测到多行输入；请只粘贴单行的 HEYGEN API Key（不要粘贴状态文本）。')
+                return
+        except Exception:
+            pass
+        try:
+            # apply to generator and keep raw in memory
+            self._raw_api_key = new_key
             self.generator.api_key = new_key
-            # update entry to masked form
-            def _mask(k):
-                if not k:
-                    return ''
-                k = str(k)
-                if len(k) <= 8:
-                    return k[:2] + '****' + k[-2:]
-                return k[:4] + '...' + k[-4:]
-            self.api_key_entry_var.set(_mask(new_key))
+            # update entry display according to visibility flag
+            if self.api_key_shown:
+                self.api_key_entry_var.set(new_key)
+            else:
+                masked = (str(new_key)[:4] + '...' + str(new_key)[-4:]) if len(str(new_key)) > 8 else (str(new_key)[:2] + '****' + str(new_key)[-2:])
+                self.api_key_entry_var.set(masked)
             messagebox.showinfo("API Key", "已应用新的 API Key（仅当前会话）")
-            # log masked key for confirmation
             try:
-                ks = str(new_key)
-                masked = ks[:4] + '...' + ks[-4:] if len(ks) > 8 else (ks[:2] + '****' + ks[-2:])
                 self.log_status(f"已应用 API Key（掩码）: {masked}")
             except Exception:
                 pass
@@ -906,6 +989,13 @@ class HeyGenGUI:
             raw = simpledialog.askstring("粘贴 API Key", "检测到 401 未授权，请粘贴有效的 HEYGEN API KEY（不会保存到磁盘）", show='*')
             if not raw:
                 return False
+            # refuse multi-line raw input
+            try:
+                if '\n' in raw or '\r' in raw or len(str(raw).splitlines()) > 1:
+                    messagebox.showerror('API Key', '检测到多行输入；请只粘贴单行的 HEYGEN API Key（不要粘贴状态文本）。')
+                    return False
+            except Exception:
+                pass
             self.generator.api_key = raw.strip()
             # update entry masked
             def _mask(k):
@@ -941,6 +1031,14 @@ class HeyGenGUI:
             try:
                 raw = simpledialog.askstring("粘贴 API Key", "检测到 401 未授权，请粘贴有效的 HEYGEN API KEY（不会保存到磁盘）", show='*')
                 if raw:
+                    # refuse multiline pasted value
+                    try:
+                        if '\n' in raw or '\r' in raw or len(str(raw).splitlines()) > 1:
+                            messagebox.showerror('API Key', '检测到多行输入；请只粘贴单行的 HEYGEN API Key（不要粘贴状态文本）。')
+                            result['applied'] = False
+                            return
+                    except Exception:
+                        pass
                     self.generator.api_key = raw.strip()
                     # update entry masked on main thread
                     def _mask(k):
@@ -975,6 +1073,37 @@ class HeyGenGUI:
         notified = evt.wait(timeout)
         return result.get('applied', False) if notified else False
 
+    def toggle_api_key_visibility(self):
+        """切换 API Key 在输入框中的显示/隐藏（只影响显示，不改变已存 raw key）。"""
+        try:
+            # flip flag
+            self.api_key_shown = not getattr(self, 'api_key_shown', False)
+            if self.api_key_shown:
+                # show raw
+                self.api_key_entry_var.set(self._raw_api_key or '')
+                try:
+                    self.show_btn.config(text='隐藏')
+                except Exception:
+                    pass
+            else:
+                # show masked
+                k = self._raw_api_key or ''
+                if k:
+                    masked = (str(k)[:4] + '...' + str(k)[-4:]) if len(str(k)) > 8 else (str(k)[:2] + '****' + str(k)[-2:])
+                else:
+                    masked = ''
+                self.api_key_entry_var.set(masked)
+                try:
+                    self.show_btn.config(text='显示')
+                except Exception:
+                    pass
+        except Exception as e:
+            # best-effort: do nothing on failure
+            try:
+                self.log_status(f"toggle_api_key_visibility failed: {e}")
+            except Exception:
+                pass
+
     def paste_key_from_clipboard_and_apply(self):
         """从系统剪贴板读取完整 Key 并应用到当前会话（不写磁盘）。"""
         try:
@@ -987,18 +1116,24 @@ class HeyGenGUI:
             if not raw:
                 messagebox.showwarning("API Key", "剪贴板为空，请复制完整的 HEYGEN API Key 后重试。")
                 return
+            # sanitize clipboard and reject multi-line status text
             new_key = raw.strip()
-            # apply directly
+            # refuse multi-line clipboard value
             try:
+                if '\n' in new_key or '\r' in new_key or len(str(new_key).splitlines()) > 1:
+                    messagebox.showerror('API Key', '检测到多行输入；请只粘贴单行的 HEYGEN API Key（不要粘贴状态文本）。')
+                    return
+            except Exception:
+                pass
+            # apply directly and store raw
+            try:
+                self._raw_api_key = new_key
                 self.generator.api_key = new_key
-                def _mask(k):
-                    if not k:
-                        return ''
-                    k = str(k)
-                    if len(k) <= 8:
-                        return k[:2] + '****' + k[-2:]
-                    return k[:4] + '...' + k[-4:]
-                self.api_key_entry_var.set(_mask(new_key))
+                if self.api_key_shown:
+                    self.api_key_entry_var.set(new_key)
+                else:
+                    masked = (str(new_key)[:4] + '...' + str(new_key)[-4:]) if len(str(new_key)) > 8 else (str(new_key)[:2] + '****' + str(new_key)[-2:])
+                    self.api_key_entry_var.set(masked)
                 messagebox.showinfo("API Key", "已从剪贴板应用 API Key（仅当前会话）")
                 try:
                     ks = str(new_key)
@@ -1007,7 +1142,7 @@ class HeyGenGUI:
                 except Exception:
                     pass
                 try:
-                    self._write_status_file({'last_action': 'paste_apply_key', 'masked_key': _mask(new_key)})
+                    self._write_status_file({'last_action': 'paste_apply_key', 'masked_key': masked})
                 except Exception:
                     pass
             except Exception as e:
@@ -1019,7 +1154,8 @@ class HeyGenGUI:
         """把当前会话的完整 API Key 持久化写入项目根的 .env.heygen（会提示确认）。"""
         try:
             # try to obtain the raw key from generator
-            key = getattr(self.generator, 'api_key', None)
+            # prefer raw in-memory key
+            key = getattr(self, '_raw_api_key', None) or getattr(self.generator, 'api_key', None)
             # if key looks masked or empty, prompt for raw key
             need_prompt = False
             if not key:
@@ -1091,6 +1227,7 @@ class HeyGenGUI:
         else:
             status = "✗ " + status
 
+        self._set_avail_status(status)
         self._set_avail_status(status)
 
     def _safe_set_progress(self, value):

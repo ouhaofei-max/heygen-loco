@@ -9,11 +9,53 @@ from dotenv import load_dotenv
 load_dotenv('.env.heygen')
 
 class LocalHeyGenVideoGenerator:
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str,
+                 retry_total: Optional[int] = None,
+                 retry_backoff: Optional[float] = None,
+                 retry_status_forcelist: Optional[List[int]] = None):
+        """
+        api_key: HeyGen API key
+        retry_*: optional retry configuration. If None, values are read from environment variables:
+          HEYGEN_REQUEST_RETRY_TOTAL (int), HEYGEN_REQUEST_RETRY_BACKOFF (float),
+          HEYGEN_REQUEST_RETRY_STATUS (comma-separated ints)
+        Constructor params override environment variables.
+        """
         self.api_key = api_key
         self.video_count = 0
         self.default_template_id = "f5816b4a65764e068f0ada4f7b15162e"
         self.output_base_dir = "videos"
+        # create a requests Session with retry/backoff to improve resiliency
+        try:
+            from requests.adapters import HTTPAdapter
+            from urllib3.util.retry import Retry
+            # determine retry params (constructor args override env vars)
+            import os
+            try:
+                env_total = int(os.getenv('HEYGEN_REQUEST_RETRY_TOTAL')) if os.getenv('HEYGEN_REQUEST_RETRY_TOTAL') else None
+            except Exception:
+                env_total = None
+            try:
+                env_backoff = float(os.getenv('HEYGEN_REQUEST_RETRY_BACKOFF')) if os.getenv('HEYGEN_REQUEST_RETRY_BACKOFF') else None
+            except Exception:
+                env_backoff = None
+            try:
+                env_status = os.getenv('HEYGEN_REQUEST_RETRY_STATUS')
+                env_status_list = [int(x.strip()) for x in env_status.split(',')] if env_status else None
+            except Exception:
+                env_status_list = None
+
+            total = retry_total if retry_total is not None else (env_total if env_total is not None else 3)
+            backoff = retry_backoff if retry_backoff is not None else (env_backoff if env_backoff is not None else 0.5)
+            status_forcelist = retry_status_forcelist if retry_status_forcelist is not None else (env_status_list if env_status_list is not None else [429, 500, 502, 503, 504])
+
+            self._session = requests.Session()
+            retries = Retry(total=total, backoff_factor=backoff, status_forcelist=tuple(status_forcelist), allowed_methods=frozenset(['GET','POST']))
+            adapter = HTTPAdapter(max_retries=retries)
+            self._session.mount('https://', adapter)
+            self._session.mount('http://', adapter)
+        except Exception:
+            # fallback to using top-level requests if session setup fails
+            self._session = requests
 
     def set_output_directory(self, base_dir: str) -> None:
         """设置输出基础目录"""
@@ -170,7 +212,7 @@ class LocalHeyGenVideoGenerator:
         headers = {"X-Api-Key": self.api_key, "Accept": "application/json"}
 
         print(f"获取模板 {template_id} 的变量信息...")
-        resp = requests.get(url, headers=headers, timeout=10)
+        resp = self._session.get(url, headers=headers, timeout=10)
         resp.raise_for_status()
 
         data = resp.json()
@@ -188,7 +230,7 @@ class LocalHeyGenVideoGenerator:
         last_err = None
         for url in urls:
             try:
-                resp = requests.get(url, headers=headers, timeout=10)
+                resp = self._session.get(url, headers=headers, timeout=10)
                 resp.raise_for_status()
                 j = resp.json()
                 # try common shapes
@@ -236,7 +278,7 @@ class LocalHeyGenVideoGenerator:
         last_err = None
         for url in urls:
             try:
-                resp = requests.get(url, headers=headers, timeout=10)
+                resp = self._session.get(url, headers=headers, timeout=10)
                 resp.raise_for_status()
                 j = resp.json()
                 # normalize structure
@@ -280,7 +322,7 @@ class LocalHeyGenVideoGenerator:
         print("Submitting template video generation request...")
         print(f"URL: {url}")
         print(f"Variables: {list(variables.keys()) if variables else '无'}")
-        resp = requests.post(url, headers=headers, json=payload, timeout=60)
+        resp = self._session.post(url, headers=headers, json=payload, timeout=60)
 
         print(f"Response status: {resp.status_code}")
         if resp.status_code != 200:
@@ -333,7 +375,7 @@ class LocalHeyGenVideoGenerator:
                 # include last polled status data to help diagnose why the job did not complete
                 raise TimeoutError(f"Video generation timed out after {timeout_seconds} seconds. Last status: {last_status_data}")
 
-            resp = requests.get(status_url, headers={"X-Api-Key": self.api_key}, timeout=10)
+            resp = self._session.get(status_url, headers={"X-Api-Key": self.api_key}, timeout=10)
             resp.raise_for_status()
             resp_json = resp.json()
             # Support wrapper { code:..., data: {...}, message: ... } or raw data
@@ -401,7 +443,7 @@ class LocalHeyGenVideoGenerator:
 
         tmp_filename = filename + '.part'
         try:
-            resp = requests.get(video_url, stream=True, timeout=60)
+            resp = self._session.get(video_url, stream=True, timeout=60)
             resp.raise_for_status()
 
             total_size = int(resp.headers.get('content-length', 0) or 0)
