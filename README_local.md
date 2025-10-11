@@ -358,3 +358,87 @@ python gui_heygen.py
 ## 获取API密钥
 
 在[HeyGen官网](https://app.heygen.com/settings/api-key)获取API密钥。
+
+## 常见故障与排查
+
+下面列出本地运行时常见的问题和可执行的排查/修复命令。
+
+- 启动脚本（`启动视频生成器.command`）双击无反应或不可执行：
+  - 确保脚本可执行：
+    ```bash
+    chmod +x 启动视频生成器.command
+    ./启动视频生成器.command
+    ```
+  - 如果双击提示未受信任，打开“系统设置 → 隐私与安全”并允许运行，或用终端运行查看错误信息。
+
+- 脚本指向了错误的 Python 路径或硬编码了 Python 版本：
+  - 编辑 `启动视频生成器.command`，改为激活 `.venv` 或使用系统 `python3`；或直接运行：
+    ```bash
+    source .venv/bin/activate
+    python gui_heygen.py
+    ```
+  - 检查 Python 路径与版本：
+    ```bash
+    which python3
+    python3 --version
+    ```
+
+- 依赖安装失败（pip 报错、模块缺失）：
+  - 使用 venv 并升级安装工具，再安装依赖：
+    ```bash
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install --upgrade pip setuptools wheel
+    python -m pip install -r requirements_local.txt
+    ```
+  - 如果使用 Homebrew Python，确保 PATH 中优先使用 Homebrew 的 Python（通常在 `/opt/homebrew/bin` 或 `/usr/local/bin`）。
+
+- 环境变量 `HEYGEN_API_KEY` 未生效或 API 验证失败：
+  - 测试 API 连接：
+    ```bash
+    python test_api.py
+    ```
+  - 临时导出：
+    ```bash
+    export HEYGEN_API_KEY="your_key_here"
+    ```
+  - 或使用 `.env.heygen` 并在运行前加载：
+    ```bash
+    cp .env.example .env.heygen
+    source .env.heygen
+    ```
+
+- HTTP/网络/代理问题（请求超时、连接被拒绝）：
+  - 检查网络和代理设置，确认能访问 HeyGen API 域名。
+  - 如果在公司网络，尝试使用个人热点或 VPN 排查防火墙。
+
+- 生成超时或模板报错：
+  - 增加超时时间（例如 `--timeout 1200`），或检查模板是否支持你传入的变量（使用 `--list-vars`）。
+
+- 视频无法保存或权限错误：
+  - 检查 `videos/` 目录权限并确保磁盘空间足够：
+    ```bash
+    ls -la videos || mkdir -p videos
+    du -sh .
+    df -h .
+    chmod -R u+rw videos
+    ```
+
+- GUI 启动报错或窗口不显示：
+  - 在终端运行 `python gui_heygen.py`，查看 traceback 并按提示安装缺失库。
+  - 如果错误与 GUI 库（如 tkinter、PyQt）相关，安装相应系统依赖，例如 macOS 下可能需要安装 `tcl-tk`：
+    ```bash
+    brew install tcl-tk
+    ```
+
+- 日志与调试：
+  - 在终端运行可获得实时日志，或将输出重定向到文件以便分析：
+    ```bash
+    ./启动视频生成器.command > ./app.log 2>&1
+    tail -n 200 ./app.log
+    ```
+
+- Webhook / 本地服务器问题：
+  - 如果使用 `webhook_server.py` 或本地回调，请确认端口可访问并且未被防火墙阻拦；在公网回调场景中，使用 ngrok 或类似工具做端口映射测试。
+
+如果遇到具体错误（traceback 或日志），请把错误粘贴出来，我可以进一步根据错误给出精确修复步骤。

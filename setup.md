@@ -56,6 +56,44 @@ Notes & Troubleshooting
 - If Python version mismatch occurs, ensure you use a compatible Python (3.7+; 3.10+ recommended).
 - For CLI usage see `local_heygen.py` examples in README_local.md.
 
+Troubleshooting (common issues)
+
+- Launch script not executable or no response when double-clicking:
+	```bash
+	chmod +x 启动视频生成器.command
+	./启动视频生成器.command
+	```
+
+- Wrong/hardcoded Python path in the original script:
+	- Edit `启动视频生成器.command` to use `.venv` or `python3`, or run directly:
+		```bash
+		source .venv/bin/activate
+		python gui_heygen.py
+		```
+
+- Dependency install failures:
+	```bash
+	python3 -m venv .venv
+	source .venv/bin/activate
+	python -m pip install --upgrade pip setuptools wheel
+	python -m pip install -r requirements_local.txt
+	```
+
+- HEYGEN_API_KEY not set or API authentication failing:
+	```bash
+	export HEYGEN_API_KEY="your_key_here"
+	python test_api.py
+	```
+
+- Network / proxy issues:
+	- Try a different network (mobile hotspot) or configure proxy settings if in a corporate network.
+
+- GUI errors or missing GUI libraries:
+	- Run `python gui_heygen.py` in terminal and follow traceback to install missing libs.
+
+- If you need help debugging a specific error, paste the terminal traceback and I will provide targeted fixes.
+
+
 ----
 
 简体中文快速指南
