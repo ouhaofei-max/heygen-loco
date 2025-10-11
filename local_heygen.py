@@ -2,13 +2,92 @@ import requests
 import os
 import time
 import argparse
-from typing import Optional, List, Dict
+import json
+from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 
 # Load environment variables from .env.heygen file
 load_dotenv('.env.heygen')
 
+
+class HeyGenStageError(RuntimeError):
+    """封装带阶段信息的异常，便于上层展示更精确的错误上下文。"""
+
+    def __init__(self, stage: str, message: str,
+                 status_code: Optional[int] = None,
+                 response_snippet: Optional[str] = None,
+                 payload_snippet: Optional[str] = None):
+        self.stage = stage
+        self.base_message = message
+        self.status_code = status_code
+        self.response_snippet = response_snippet
+        self.payload_snippet = payload_snippet
+
+        parts = [f"阶段: {stage}", message]
+        if status_code is not None:
+            parts.append(f"HTTP {status_code}")
+        if response_snippet:
+            parts.append(f"响应片段: {response_snippet}")
+        if payload_snippet:
+            parts.append(f"Payload: {payload_snippet}")
+        super().__init__(' | '.join(parts))
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "stage": self.stage,
+            "message": self.base_message,
+            "status_code": self.status_code,
+            "response_snippet": self.response_snippet,
+            "payload_snippet": self.payload_snippet,
+        }
+
 class LocalHeyGenVideoGenerator:
+    def get_user_info(self) -> dict:
+        """查询HeyGen账号用户信息，返回字典。"""
+        url = "https://api.heygen.com/v1/user/me"
+        api_key = self.api_key or os.getenv('HEYGEN_API_KEY', '')
+        headers = {
+            "accept": "application/json",
+            "x-api-key": api_key
+        }
+        if not api_key or api_key.strip() in ('', '<your-api-key>'):
+            return {"error": "API Key 未配置或无效，请在设置中填写有效的 HEYGEN_API_KEY。"}
+        try:
+            resp = self._session.get(url, headers=headers, timeout=10)
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            if resp.status_code != 200:
+                return {"error": f"HTTP {resp.status_code}", "response": data or resp.text}
+            if not data:
+                return {"error": "返回内容为空或非JSON", "response": resp.text}
+            return data
+        except Exception as e:
+            return {"error": f"请求异常: {e}"}
+    def get_remaining_quota(self) -> dict:
+        """查询HeyGen账号剩余配额，返回字典。"""
+        url = "https://api.heygen.com/v2/user/remaining_quota"
+        api_key = self.api_key or os.getenv('HEYGEN_API_KEY', '')
+        headers = {
+            "accept": "application/json",
+            "x-api-key": api_key
+        }
+        if not api_key or api_key.strip() in ('', '<your-api-key>'):
+            return {"error": "API Key 未配置或无效，请在设置中填写有效的 HEYGEN_API_KEY。"}
+        try:
+            resp = self._session.get(url, headers=headers, timeout=10)
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            if resp.status_code != 200:
+                return {"error": f"HTTP {resp.status_code}", "response": data or resp.text}
+            if not data:
+                return {"error": "返回内容为空或非JSON", "response": resp.text}
+            return data
+        except Exception as e:
+            return {"error": f"请求异常: {e}"}
     def __init__(self, api_key: str,
                  retry_total: Optional[int] = None,
                  retry_backoff: Optional[float] = None,
@@ -56,6 +135,60 @@ class LocalHeyGenVideoGenerator:
         except Exception:
             # fallback to using top-level requests if session setup fails
             self._session = requests
+
+    @staticmethod
+    def _shorten_text(text: Optional[str], max_length: int = 300) -> Optional[str]:
+        if text is None:
+            return None
+        value = str(text)
+        if len(value) > max_length:
+            return value[:max_length] + "..."
+        return value
+
+    @staticmethod
+    def _safe_json_snippet(data: Any, max_length: int = 300) -> Optional[str]:
+        if data is None:
+            return None
+        try:
+            text = json.dumps(data, ensure_ascii=False)
+        except Exception:
+            text = str(data)
+        return LocalHeyGenVideoGenerator._shorten_text(text, max_length)
+
+    def _payload_summary(self, payload: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not payload:
+            return None
+        return self._safe_json_snippet(payload, 300)
+
+    def _response_snippet(self, response: Optional[requests.Response]) -> Optional[str]:
+        if response is None:
+            return None
+        try:
+            content_type = response.headers.get('content-type', '')
+        except Exception:
+            content_type = ''
+        if isinstance(content_type, str) and 'application/json' in content_type.lower():
+            try:
+                data = response.json()
+            except Exception:
+                data = response.text
+            return self._safe_json_snippet(data, 400)
+        try:
+            text = response.text
+        except Exception:
+            text = None
+        return self._shorten_text(text, 400)
+
+    @staticmethod
+    def _headers_snippet(headers: Optional[Dict[str, Any]], max_items: int = 12) -> Optional[str]:
+        if not headers:
+            return None
+        try:
+            items = list(headers.items())
+        except Exception:
+            return None
+        snippet = '; '.join(f"{k}: {v}" for k, v in items[:max_items])
+        return LocalHeyGenVideoGenerator._shorten_text(snippet, 400)
 
     def set_output_directory(self, base_dir: str) -> None:
         """设置输出基础目录"""
@@ -422,7 +555,7 @@ class LocalHeyGenVideoGenerator:
             time.sleep(5)
 
     def _download_video(self, video_url: str, filename: str, progress_callback=None) -> None:
-        """下载视频文件，支持进度显示，并在出错时记录详细日志到 <target_dir>/download_errors.log"""
+        """下载视频文件，支持进度显示，并在出错时记录详细日志到 <target_dir>/download_errors.log。"""
         import os
         import time
         import traceback
@@ -442,170 +575,306 @@ class LocalHeyGenVideoGenerator:
         _log(f"START_DOWNLOAD url={video_url} target={filename}")
 
         tmp_filename = filename + '.part'
+
         try:
-            resp = self._session.get(video_url, stream=True, timeout=60)
-            resp.raise_for_status()
-
-            total_size = int(resp.headers.get('content-length', 0) or 0)
-            downloaded_size = 0
-
-            with open(tmp_filename, 'wb') as f:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    if not chunk:
-                        continue
-                    try:
-                        f.write(chunk)
-                        f.flush()
-                        try:
-                            os.fsync(f.fileno())
-                        except Exception:
-                            # fsync may not be available on all platforms/FS; ignore
-                            pass
-                    except Exception as e:
-                        _log(f"WRITE_ERROR wrote={downloaded_size} err={e}")
-                        raise
-                    downloaded_size += len(chunk)
-
-                    if total_size > 0:
-                        progress = (downloaded_size / total_size) * 100
-                        if progress_callback:
-                            try:
-                                progress_callback('download', min(99, int(progress)), f"下载中 {int(progress)}%")
-                            except Exception:
-                                pass
-                    else:
-                        if progress_callback:
-                            try:
-                                progress_callback('download', None, '下载中')
-                            except Exception:
-                                pass
-
-            # atomic rename
+            max_attempts = int(os.getenv('HEYGEN_DOWNLOAD_RETRY_TOTAL', '3') or 3)
+        except Exception:
+            max_attempts = 3
+        try:
+            backoff = float(os.getenv('HEYGEN_DOWNLOAD_RETRY_BACKOFF', '1.5') or 1.5)
+        except Exception:
+            backoff = 1.5
+        retry_statuses_env = os.getenv('HEYGEN_DOWNLOAD_RETRY_STATUS')
+        retry_statuses = {500, 502, 503, 504, 429}
+        if retry_statuses_env:
             try:
-                os.replace(tmp_filename, filename)
-            except Exception as e:
-                _log(f"RENAME_ERROR tmp={tmp_filename} -> {filename} err={e}")
-                raise
-
-            file_size_mb = os.path.getsize(filename) / (1024 * 1024)
-            _log(f"COMPLETE size_bytes={int(file_size_mb * 1024 * 1024)}")
-            print(f"下载完成，大小: {file_size_mb:.2f} MB")
-
-            # Attempt to unreserve seq in GUI status file if present (best-effort)
-            try:
-                # filename expected pattern: .../videos/<lang>/chapter_<chapter>/ai-<langcode>-<chapter>-vNNN.mp4
-                import json
-                bn = os.path.basename(filename)
-                m = None
-                try:
-                    import re
-                    m = re.match(r"^ai-([a-zA-Z0-9]+)-(\d+)-v(\d{3})\.mp4$", bn)
-                except Exception:
-                    m = None
-                if m:
-                    lang_code = m.group(1)
-                    chapter_str = m.group(2)
-                    seq_s = m.group(3)
-                    try:
-                        seq_i = int(seq_s)
-                        chapter_i = int(chapter_str)
-                        # map lang_code back to lang (best-effort)
-                        reverse_map = {"cn": "zh", "en": "en", "jp": "ja", "ko": "ko"}
-                        lang = reverse_map.get(lang_code, lang_code)
-                        try:
-                            import download_queue
-                            download_queue.unreserve_seq(lang, chapter_i, seq_i)
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
+                retry_statuses = {int(x.strip()) for x in retry_statuses_env.split(',') if x.strip()}
+                if not retry_statuses:
+                    retry_statuses = {500, 502, 503, 504, 429}
             except Exception:
-                pass
+                retry_statuses = {500, 502, 503, 504, 429}
 
-        except Exception as e:
-            tb = traceback.format_exc()
-            _log(f"ERROR during download: {e}. TRACE: {tb}")
-            # if partial exists, log its size
+        attempt = 0
+        while attempt < max_attempts:
+            attempt += 1
+            resp = None
             try:
                 if os.path.exists(tmp_filename):
-                    _log(f"PARTIAL_EXISTS {tmp_filename} size={os.path.getsize(tmp_filename)}")
-            except Exception:
-                pass
-            # re-raise so callers become aware
-            raise
+                    try:
+                        os.remove(tmp_filename)
+                    except Exception:
+                        pass
+
+                _log(f"ATTEMPT {attempt}/{max_attempts}")
+                resp = self._session.get(video_url, stream=True, timeout=60)
+
+                status_code = getattr(resp, 'status_code', None)
+                if status_code in retry_statuses and attempt < max_attempts:
+                    _log(f"HTTP_RETRY attempt={attempt} status={status_code} headers={self._headers_snippet(resp.headers)}")
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    time.sleep(backoff * attempt)
+                    continue
+
+                resp.raise_for_status()
+
+                total_size = int(resp.headers.get('content-length', 0) or 0)
+                downloaded_size = 0
+
+                with open(tmp_filename, 'wb') as f:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if not chunk:
+                            continue
+                        try:
+                            f.write(chunk)
+                            f.flush()
+                            try:
+                                os.fsync(f.fileno())
+                            except Exception:
+                                pass
+                        except Exception as e:
+                            _log(f"WRITE_ERROR attempt={attempt} wrote={downloaded_size} err={e}")
+                            raise
+                        downloaded_size += len(chunk)
+
+                        if total_size > 0:
+                            progress = (downloaded_size / total_size) * 100
+                            if progress_callback:
+                                try:
+                                    progress_callback('download', min(99, int(progress)), f"下载中 {int(progress)}%")
+                                except Exception:
+                                    pass
+                        else:
+                            if progress_callback:
+                                try:
+                                    progress_callback('download', None, '下载中')
+                                except Exception:
+                                    pass
+
+                try:
+                    os.replace(tmp_filename, filename)
+                except Exception as e:
+                    _log(f"RENAME_ERROR tmp={tmp_filename} -> {filename} err={e}")
+                    raise
+
+                file_size_mb = os.path.getsize(filename) / (1024 * 1024)
+                _log(f"COMPLETE attempt={attempt} size_bytes={int(file_size_mb * 1024 * 1024)}")
+                print(f"下载完成，大小: {file_size_mb:.2f} MB")
+
+                try:
+                    import json
+                    bn = os.path.basename(filename)
+                    m = None
+                    try:
+                        import re
+                        m = re.match(r"^ai-([a-zA-Z0-9]+)-(\d+)-v(\d{3})\\.mp4$", bn)
+                    except Exception:
+                        m = None
+                    if m:
+                        lang_code = m.group(1)
+                        chapter_str = m.group(2)
+                        seq_s = m.group(3)
+                        try:
+                            seq_i = int(seq_s)
+                            chapter_i = int(chapter_str)
+                            reverse_map = {"cn": "zh", "en": "en", "jp": "ja", "ko": "ko"}
+                            lang = reverse_map.get(lang_code, lang_code)
+                            try:
+                                import download_queue
+                                download_queue.unreserve_seq(lang, chapter_i, seq_i)
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+                return
+
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as net_err:
+                _log(f"NETWORK_ERROR attempt={attempt} err={net_err}")
+                if attempt >= max_attempts:
+                    raise
+                time.sleep(backoff * attempt)
+                continue
+            except requests.exceptions.HTTPError as http_err:
+                response = getattr(http_err, 'response', None)
+                status_code = response.status_code if response else None
+                headers_info = self._headers_snippet(response.headers if response else None)
+                body_snippet = self._response_snippet(response)
+                _log(f"HTTP_ERROR attempt={attempt} status={status_code} headers={headers_info} body={body_snippet}")
+                if attempt >= max_attempts or (status_code is not None and status_code not in retry_statuses):
+                    raise
+                time.sleep(backoff * attempt)
+                continue
+            except Exception as e:
+                tb = traceback.format_exc()
+                _log(f"ERROR attempt={attempt} err={e}. TRACE: {tb}")
+                try:
+                    if os.path.exists(tmp_filename):
+                        size = os.path.getsize(tmp_filename)
+                        _log(f"PARTIAL_EXISTS {tmp_filename} size={size}")
+                except Exception:
+                    pass
+                if attempt >= max_attempts:
+                    raise
+                time.sleep(backoff * attempt)
+                continue
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+        raise RuntimeError("下载失败，超过最大重试次数")
 
     def generate_video(self, audio_url: str = None, text: str = None, custom_variables: dict = None,
                       lang: str = "zh", chapter: int = 1, title: str = "New Video",
-                      template_id: Optional[str] = None, dimension: dict = None, progress_callback=None) -> str:
+                      template_id: Optional[str] = None, dimension: dict = None, progress_callback=None,
+                      seq_num: Optional[int] = None) -> str:
         if not template_id:
             template_id = self.default_template_id
 
-        # 检查输入参数
         if not audio_url and not text and not custom_variables:
             raise ValueError("必须提供audio_url、text或custom_variables之一")
 
-        try:
-            print(f"🎬 开始生成视频...")
-            print(f"📋 参数: 语言={lang}, 章节={chapter}, 标题={title}")
+        print("🎬 开始生成视频...")
+        print(f"📋 参数: 语言={lang}, 章节={chapter}, 标题={title}")
 
-            # 获取模板变量信息
-            template_vars = self.get_template_variables(template_id)
-
-            # 根据模板变量构造payload
+        # 构造模板变量
+        template_vars = self.get_template_variables(template_id)
+        variables: Dict[str, Any] = {}
+        if custom_variables:
+            variables = custom_variables
+            print(f"🔧 使用自定义变量: {list(custom_variables.keys())}")
+        elif template_vars:
+            for var_name, var_info in template_vars.items():
+                var_type = var_info.get("type")
+                if var_type == "text" and text:
+                    variables[var_name] = {
+                        "name": var_name,
+                        "type": "text",
+                        "properties": {"content": text}
+                    }
+                    print(f"📝 设置文字变量 {var_name}: {text[:50]}...")
+                elif var_type == "audio" and audio_url:
+                    variables[var_name] = {
+                        "name": var_name,
+                        "type": "audio",
+                        "properties": {"url": audio_url}
+                    }
+                    print(f"🎵 设置音频变量 {var_name}: {audio_url}")
+        else:
             variables = {}
+            print("⚠️ 模板不支持变量输入，使用默认配置")
 
-            if custom_variables:
-                # 使用用户提供的自定义变量
-                variables = custom_variables
-                print(f"🔧 使用自定义变量: {list(custom_variables.keys())}")
-            elif template_vars:
-                # 根据模板变量类型自动构造
-                for var_name, var_info in template_vars.items():
-                    var_type = var_info.get("type")
-                    if var_type == "text" and text:
-                        variables[var_name] = {
-                            "name": var_name,
-                            "type": "text",
-                            "properties": {"content": text}
-                        }
-                        print(f"📝 设置文字变量 {var_name}: {text[:50]}...")
-                    elif var_type == "audio" and audio_url:
-                        variables[var_name] = {
-                            "name": var_name,
-                            "type": "audio",
-                            "properties": {"url": audio_url}
-                        }
-                        print(f"🎵 设置音频变量 {var_name}: {audio_url}")
-            else:
-                # 模板不支持变量，使用空变量（向后兼容）
-                variables = {}
-                print("⚠️ 模板不支持变量输入，使用默认配置")
+        submit_payload = {
+            "lang": lang,
+            "chapter": chapter,
+            "title": title,
+            "variables": list(variables.keys()) if variables else [],
+        }
+        if dimension:
+            submit_payload["dimension"] = dimension
 
+        try:
             video_id = self._create_video_from_template(template_id=template_id, title=title, variables=variables, dimension=dimension)
-            print(f"⏳ 正在轮询生成状态...")
+        except HeyGenStageError:
+            raise
+        except requests.exceptions.HTTPError as http_err:
+            response = getattr(http_err, 'response', None)
+            raise HeyGenStageError(
+                "提交请求",
+                f"调用模板生成接口失败: {http_err}",
+                status_code=response.status_code if response else None,
+                response_snippet=self._response_snippet(response),
+                payload_snippet=self._payload_summary(submit_payload),
+            ) from http_err
+        except requests.exceptions.RequestException as req_err:
+            raise HeyGenStageError(
+                "提交请求",
+                f"网络错误: {req_err}",
+                payload_snippet=self._payload_summary(submit_payload)
+            ) from req_err
+        except Exception as exc:
+            raise HeyGenStageError(
+                "提交请求",
+                f"创建任务异常: {exc}",
+                payload_snippet=self._payload_summary(submit_payload)
+            ) from exc
+
+        print("⏳ 正在轮询生成状态...")
+        poll_payload = {"video_id": video_id}
+        try:
             video_url = self._poll_status(video_id=video_id, progress_callback=progress_callback)
-            if not video_url:
-                raise RuntimeError("视频生成失败")
+        except HeyGenStageError:
+            raise
+        except requests.exceptions.HTTPError as http_err:
+            response = getattr(http_err, 'response', None)
+            raise HeyGenStageError(
+                "轮询状态",
+                f"轮询失败: {http_err}",
+                status_code=response.status_code if response else None,
+                response_snippet=self._response_snippet(response),
+                payload_snippet=self._payload_summary(poll_payload),
+            ) from http_err
+        except Exception as exc:
+            raise HeyGenStageError(
+                "轮询状态",
+                f"轮询异常: {exc}",
+                payload_snippet=self._payload_summary(poll_payload)
+            ) from exc
 
-            filename = self._format_filename(lang=lang, chapter=chapter)
-            print(f"💾 正在下载视频到 {filename}...")
+        if not video_url:
+            raise HeyGenStageError(
+                "轮询状态",
+                "HeyGen 未返回下载地址",
+                payload_snippet=self._payload_summary(poll_payload)
+            )
+
+        filename = self._format_filename(lang=lang, chapter=chapter, seq_num=seq_num)
+        download_payload = {"video_url": video_url, "filename": filename}
+        print(f"💾 正在下载视频到 {filename}...")
+        try:
             self._download_video(video_url, filename, progress_callback=progress_callback)
-            return filename
+        except HeyGenStageError:
+            raise
+        except requests.exceptions.HTTPError as http_err:
+            response = getattr(http_err, 'response', None)
+            raise HeyGenStageError(
+                "下载文件",
+                f"下载请求失败: {http_err}",
+                status_code=response.status_code if response else None,
+                response_snippet=self._response_snippet(response),
+                payload_snippet=self._payload_summary(download_payload)
+            ) from http_err
+        except requests.exceptions.RequestException as req_err:
+            response = getattr(req_err, 'response', None)
+            raise HeyGenStageError(
+                "下载文件",
+                f"网络错误: {req_err}",
+                status_code=response.status_code if response else None,
+                response_snippet=self._response_snippet(response),
+                payload_snippet=self._payload_summary(download_payload)
+            ) from req_err
+        except Exception as exc:
+            raise HeyGenStageError(
+                "下载文件",
+                f"写入文件失败: {exc}",
+                payload_snippet=self._payload_summary(download_payload)
+            ) from exc
 
-        except requests.exceptions.RequestException as e:
-            raise RuntimeError(f"网络请求失败: {e}")
-        except Exception as e:
-            raise RuntimeError(f"未知错误: {e}")
+        return filename
 
     def generate_videos_batch(self, tasks: List[Dict], max_concurrent: int = 2) -> List[Dict]:
         """
         批量生成视频
-
         Args:
             tasks: 任务列表，每个任务包含生成参数
             max_concurrent: 最大并发数
-            timeout_seconds: 超时时间（秒）
-
         Returns:
             结果列表，每个结果包含任务信息和生成结果
         """
@@ -614,6 +883,7 @@ class LocalHeyGenVideoGenerator:
 
         results = []
         lock = threading.Lock()
+        submitted_titles = set()  # 防止重复提交
 
         def process_task(task: Dict) -> Dict:
             """处理单个任务"""
@@ -621,7 +891,8 @@ class LocalHeyGenVideoGenerator:
                 "task": task,
                 "success": False,
                 "filename": None,
-                "error": None
+                "error": None,
+                "error_detail": None
             }
 
             try:
@@ -633,6 +904,15 @@ class LocalHeyGenVideoGenerator:
                 chapter = task.get("chapter", 1)
                 title = task.get("title", f"Batch Video {chapter}")
                 template_id = task.get("template_id")
+                seq = task.get("_seq") if isinstance(task.get("_seq"), int) else None
+
+                # 防止同名任务重复提交
+                unique_key = f"{lang}-{chapter}-{title}-{seq if seq is not None else 'auto'}"
+                with lock:
+                    if unique_key in submitted_titles:
+                        task_result["error"] = "任务已提交，跳过重复提交"
+                        return task_result
+                    submitted_titles.add(unique_key)
 
                 filename = self.generate_video(
                     audio_url=audio_url,
@@ -641,12 +921,16 @@ class LocalHeyGenVideoGenerator:
                     lang=lang,
                     chapter=chapter,
                     title=title,
-                    template_id=template_id
+                    template_id=template_id,
+                    seq_num=seq
                 )
 
                 task_result["success"] = True
                 task_result["filename"] = filename
 
+            except HeyGenStageError as stage_err:
+                task_result["error"] = str(stage_err)
+                task_result["error_detail"] = stage_err.as_dict()
             except Exception as e:
                 task_result["error"] = str(e)
 

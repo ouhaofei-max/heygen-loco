@@ -8,7 +8,7 @@ import threading
 import os
 import json
 from dotenv import load_dotenv
-from local_heygen import LocalHeyGenVideoGenerator
+from local_heygen import LocalHeyGenVideoGenerator, HeyGenStageError
 import batch_generate as batch_mod
 import time
 import pathlib
@@ -34,13 +34,13 @@ class HeyGenGUI:
         self.root.geometry("600x600")
         self.root.resizable(True, True)
         # 获取API密钥（在创建widgets之前确保 generator 可用）
-    # 从环境获取 API Key（本地请在 .env.heygen 或环境变量中设置 HEYGEN_API_KEY）
-    # 不在代码中存放或回退任何真实密钥以避免泄露。
-    self.api_key = os.getenv('HEYGEN_API_KEY') or ''
+        # 从环境获取 API Key（本地请在 .env.heygen 或环境变量中设置 HEYGEN_API_KEY）
+        # 不在代码中存放或回退任何真实密钥以避免泄露。
+        self.api_key = os.getenv('HEYGEN_API_KEY') or ''
         # 不要因为没有 env 文件就退出，直接将默认 key 应用到 generator（用户可随时覆盖）
         self.generator = LocalHeyGenVideoGenerator(self.api_key)
 
-    # determine API plan from environment (default to 'free')
+        # determine API plan from environment (default to 'free')
         self.api_plan = os.getenv('HEYGEN_API_PLAN', 'free').strip().lower()
         # allowed resolutions based on plan
         if self.api_plan in ('pro', 'scale'):
@@ -48,6 +48,29 @@ class HeyGenGUI:
         else:
             # free plan: max 720p
             self.allowed_resolutions = ["360p", "480p", "720p"]
+
+        # 用户配置持久化
+        config_path_env = os.getenv('HEYGEN_GUI_CONFIG_PATH')
+        try:
+            self.config_path = pathlib.Path(config_path_env) if config_path_env else pathlib.Path.home() / '.heygen_gui_prefs.json'
+        except Exception:
+            self.config_path = pathlib.Path.home() / '.heygen_gui_prefs.json'
+        self._config_data = self._load_user_config()
+
+        saved_output_dir = self._config_data.get('output_directory')
+        if saved_output_dir:
+            try:
+                self.generator.set_output_directory(saved_output_dir)
+            except Exception:
+                pass
+
+        default_res = self._config_data.get('default_resolution')
+        if default_res in self.allowed_resolutions:
+            self._resolution_pref = default_res
+        else:
+            self._resolution_pref = "720p" if "720p" in self.allowed_resolutions else self.allowed_resolutions[-1]
+
+        self._parallel_enabled = bool(self._config_data.get('parallel_enabled', True))
 
         # 窗口居中显示
         self.center_window()
@@ -68,6 +91,80 @@ class HeyGenGUI:
             self.status_history_len = int(os.getenv('HEYGEN_GUI_STATUS_HISTORY', '50'))
         except Exception:
             self.status_history_len = 50
+
+    def _load_user_config(self) -> dict:
+        try:
+            if self.config_path.exists():
+                with open(self.config_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_user_config(self) -> None:
+        try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.config_path.parent / f"{self.config_path.name}.tmp"
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(self._config_data, f, ensure_ascii=False, indent=2)
+            tmp_path.replace(self.config_path)
+        except Exception:
+            pass
+
+    def _set_config_value(self, key: str, value):
+        if not hasattr(self, '_config_data') or self._config_data is None:
+            self._config_data = {}
+        if value is None:
+            self._config_data.pop(key, None)
+        else:
+            self._config_data[key] = value
+        try:
+            self._config_data['_updated_at'] = int(time.time())
+        except Exception:
+            pass
+        self._save_user_config()
+
+    def _persist_output_dir(self):
+        try:
+            out_dir = self.output_dir_var.get().strip()
+        except Exception:
+            out_dir = None
+        if out_dir:
+            self._set_config_value('output_directory', out_dir)
+
+    def _apply_output_dir_from_entry(self):
+        out_dir = None
+        try:
+            out_dir = self.output_dir_var.get().strip()
+        except Exception:
+            pass
+        if not out_dir:
+            return
+        try:
+            self.generator.set_output_directory(out_dir)
+            os.makedirs(out_dir, exist_ok=True)
+            self._persist_output_dir()
+        except Exception as exc:
+            try:
+                self.log_status(f"⚠️ 无法应用输出目录 {out_dir}: {exc}")
+            except Exception:
+                pass
+
+    def _on_parallel_toggle(self):
+        enabled = bool(self.parallel_var.get()) if hasattr(self, 'parallel_var') else True
+        self._parallel_enabled = enabled
+        self._set_config_value('parallel_enabled', enabled)
+
+    def _on_resolution_pref_change(self, res_var):
+        try:
+            value = res_var.get()
+        except Exception:
+            value = None
+        if value and value in self.allowed_resolutions and value != getattr(self, '_resolution_pref', None):
+            self._resolution_pref = value
+            self._set_config_value('default_resolution', value)
 
     def center_window(self):
         """将窗口居中显示"""
@@ -96,9 +193,37 @@ class HeyGenGUI:
                                font=("Arial", 16, "bold"))
         title_label.grid(row=0, column=0, columnspan=2, pady=(0, 10))
 
-    # 警告信息 已移除
+        # API Key 状态和配额区域
+        self.api_status_frame = ttk.Frame(self.main_frame)
+        self.api_status_frame.grid(row=1, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(0, 10))
+        if self.api_key:
+            status_text = f"✅ API Key 已配置 ({self.api_key[:8]}...)"
+            status_color = 'green'
+        else:
+            status_text = "⚠️  请配置 API Key 以开始使用"
+            status_color = 'orange'
+        self.api_status_label = ttk.Label(self.api_status_frame, text=status_text, foreground=status_color)
+        self.api_status_label.pack(side=tk.LEFT, padx=(0, 10))
 
-                # 输入模式选择
+        # 查询配额按钮
+        self.quota_btn = ttk.Button(self.api_status_frame, text="查询剩余配额", command=self.query_quota)
+        self.quota_btn.pack(side=tk.LEFT)
+
+        # 查询用户信息按钮
+        self.userinfo_btn = ttk.Button(self.api_status_frame, text="查询用户信息", command=self.query_userinfo)
+        self.userinfo_btn.pack(side=tk.LEFT, padx=(6,0))
+
+        # 配额显示区域
+        self.quota_var = tk.StringVar(value="")
+        self.quota_label = ttk.Label(self.api_status_frame, textvariable=self.quota_var, foreground='blue')
+        self.quota_label.pack(side=tk.LEFT, padx=(10,0))
+
+        # 用户信息显示区域
+        self.userinfo_var = tk.StringVar(value="")
+        self.userinfo_label = ttk.Label(self.api_status_frame, textvariable=self.userinfo_var, foreground='purple')
+        self.userinfo_label.pack(side=tk.LEFT, padx=(10,0))
+
+        # 输入模式选择
         mode_frame = ttk.LabelFrame(self.main_frame, text="输入模式", padding="5")
         mode_frame.grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 5))
 
@@ -114,41 +239,238 @@ class HeyGenGUI:
         self.multi_input_frame = ttk.LabelFrame(self.main_frame, text="输入内容", padding="10")
         self.multi_input_frame.grid(row=3, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
 
-        # 输入框列表和变量
+        # 输入框列表和容器必须在 toggle_input_mode 调用前初始化
         self.input_entries = []
         self.input_vars = []
-        # 每个输入对应的序号标签（用于显示分配的 vNNN 编号）
         self.input_seq_labels = []
-        # 每个输入对应的手动序号覆盖（如果用户手动设置），与 input_seq_labels 对齐
         self.input_manual_seq = []
 
-        # 控制按钮框架
-        control_frame = ttk.Frame(self.multi_input_frame)
-        control_frame.pack(fill=tk.X, pady=(0, 10))
+        self.multi_control_frame = ttk.Frame(self.multi_input_frame)
+        self.multi_control_frame.pack(fill=tk.X, pady=(0, 10))
+        ttk.Button(self.multi_control_frame, text="➕ 添加", command=self.add_input_entry).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(self.multi_control_frame, text="➖ 删除", command=self.remove_input_entry).pack(side=tk.LEFT)
 
-        ttk.Button(control_frame, text="➕ 添加", command=self.add_input_entry).pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Button(control_frame, text="➖ 删除", command=self.remove_input_entry).pack(side=tk.LEFT)
-
-        # 输入框容器
         self.entries_container = ttk.Frame(self.multi_input_frame)
         self.entries_container.pack(fill=tk.BOTH, expand=True)
 
-        # 默认创建3个输入框
-        for i in range(3):
-            self.add_input_entry()
+        # 自定义模式容器（默认隐藏，通过 pack 控制显示）
+        self.custom_container = ttk.Frame(self.multi_input_frame)
+        self.custom_container.columnconfigure(1, weight=1)
+        self.custom_label = ttk.Label(self.custom_container, text="自定义变量 JSON:")
+        self.custom_label.grid(row=0, column=0, sticky=tk.NW)
+        self.custom_text = tk.Text(self.custom_container, height=10, width=60, wrap=tk.WORD)
+        self.custom_text.grid(row=0, column=1, sticky=(tk.W, tk.E))
+        self.custom_scroll = ttk.Scrollbar(self.custom_container, orient=tk.VERTICAL, command=self.custom_text.yview)
+        self.custom_scroll.grid(row=0, column=2, sticky=(tk.N, tk.S))
+        self.custom_text.configure(yscrollcommand=self.custom_scroll.set)
 
-        # 自定义变量输入框
-        self.custom_label = ttk.Label(self.main_frame, text="自定义变量 (JSON):")
-        self.custom_text = tk.Text(self.main_frame, height=6, width=50, wrap=tk.WORD)
-        # 自定义变量输入框默认隐藏
-
-        # 语言选择
-        self.lang_label = ttk.Label(self.main_frame, text="语言:")
-        self.lang_label.grid(row=4, column=0, sticky=tk.W, pady=5)
+        # 语言
+        ttk.Label(self.main_frame, text="语言:").grid(row=4, column=0, sticky=tk.W, pady=5)
         self.lang_var = tk.StringVar(value="zh")
         self.lang_combo = ttk.Combobox(self.main_frame, textvariable=self.lang_var,
                                       values=["zh", "en", "ja", "ko"], state="readonly", width=10)
         self.lang_combo.grid(row=4, column=1, sticky=tk.W, pady=5, padx=(10, 0))
+
+        # 章节号
+        ttk.Label(self.main_frame, text="章节号:").grid(row=5, column=0, sticky=tk.W, pady=5)
+        self.chapter_var = tk.IntVar(value=1)
+        self.chapter_spin = tk.Spinbox(self.main_frame, from_=1, to=100, textvariable=self.chapter_var, width=10)
+        self.chapter_spin.grid(row=5, column=1, sticky=tk.W, pady=5, padx=(10, 0))
+
+        # 视频标题
+        ttk.Label(self.main_frame, text="视频标题:").grid(row=6, column=0, sticky=tk.W, pady=5)
+        self.title_var = tk.StringVar(value="New Video")
+        self.title_entry = ttk.Entry(self.main_frame, textvariable=self.title_var, width=50)
+        self.title_entry.grid(row=6, column=1, sticky=(tk.W, tk.E), pady=5, padx=(10, 0))
+
+        # 模板ID（可选）
+        ttk.Label(self.main_frame, text="模板ID (可选):").grid(row=7, column=0, sticky=tk.W, pady=5)
+        self.template_var = tk.StringVar()
+        self.template_entry = ttk.Entry(self.main_frame, textvariable=self.template_var, width=50)
+        self.template_entry.grid(row=7, column=1, sticky=(tk.W, tk.E), pady=5, padx=(10, 0))
+
+        # API Key 折叠
+        self.api_collapsed = True
+
+        def _toggle_api_collapse():
+            self.api_collapsed = not self.api_collapsed
+            if self.api_collapsed:
+                api_details_frame.grid_forget()
+                collapse_btn.config(text="展开 API Key")
+            else:
+                api_details_frame.grid(row=1, column=0, sticky=(tk.W, tk.E), pady=5)
+                collapse_btn.config(text="收起 API Key")
+
+        apiwrap = ttk.Frame(self.main_frame)
+        apiwrap.grid(row=8, column=1, columnspan=2, sticky=(tk.W, tk.E), pady=5)
+        collapse_btn = ttk.Button(apiwrap, text="展开 API Key", width=12, command=_toggle_api_collapse)
+        collapse_btn.grid(row=0, column=0, sticky=tk.W, padx=(0,6))
+
+        api_details_frame = ttk.Frame(apiwrap)
+
+        api_frame = ttk.Frame(api_details_frame)
+        api_frame.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=5)
+        api_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(api_frame, text="API Key:").grid(row=0, column=0, sticky=tk.W, padx=(0,6))
+        self.api_key_entry_var = tk.StringVar()
+        try:
+            raw = os.getenv('HEYGEN_API_KEY') or self.generator.api_key or ''
+        except Exception:
+            raw = ''
+        self._raw_api_key = raw
+        self.api_key_shown = False
+
+        def _mask(k):
+            if not k:
+                return ''
+            k = str(k)
+            if len(k) <= 8:
+                return k[:2] + '****' + k[-2:]
+            return k[:4] + '...' + k[-4:]
+
+        self.api_key_entry_var.set(_mask(self._raw_api_key))
+        self.api_key_entry = ttk.Entry(api_frame, textvariable=self.api_key_entry_var, width=34)
+        self.api_key_entry.grid(row=0, column=1, sticky=(tk.W, tk.E))
+
+        btn_frame = ttk.Frame(api_frame)
+        btn_frame.grid(row=0, column=2, sticky=tk.E, padx=(6,0))
+        self.show_btn = ttk.Button(btn_frame, text="显示", width=6, command=lambda: self.toggle_api_key_visibility())
+        self.show_btn.grid(row=0, column=0, padx=(0,4))
+        ttk.Button(btn_frame, text="应用", width=6, command=self.apply_api_key_from_entry).grid(row=0, column=1, padx=(0,4))
+        ttk.Button(btn_frame, text="粘贴", width=6, command=lambda: self.paste_key_from_clipboard_and_apply()).grid(row=0, column=2, padx=(0,4))
+        ttk.Button(btn_frame, text="保存", width=6, command=lambda: self.save_key_to_envfile()).grid(row=0, column=3)
+
+        if not self.api_collapsed:
+            api_details_frame.grid(row=1, column=0, sticky=(tk.W, tk.E), pady=5)
+
+        # 预设 / avatar / voice / 并发 / 下载 控件
+        options_frame = ttk.Frame(self.main_frame)
+        options_frame.grid(row=9, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
+
+        self.preset_var = tk.StringVar(value="(none)")
+        ttk.Label(options_frame, text="预设:").grid(row=0, column=0, sticky=tk.W)
+        self.preset_combo = ttk.Combobox(options_frame, textvariable=self.preset_var,
+                                        values=["(none)", "dongshuo", "shuhei", "william"], state="readonly", width=12)
+        self.preset_combo.grid(row=0, column=1, sticky=tk.W, padx=(5, 15))
+        self.PRESET_MAP = {
+            "dongshuo": {"avatar_id": "d50c222232604c349d9fd1127d1246e1", "voice_id": "a38613e06f5c439380dfbe4499941933"},
+            "shuhei": {"avatar_id": "ec41a38df401475791c95ec9437e8e4d", "voice_id": "b7e9c86648b34cc49dee7b01b0e3aec7"},
+            "william": {"avatar_id": "0c0e646bb4b34d7ca8c52b7e93fb4119", "voice_id": "4a610594bf864d7b9ce7b9ce73288ef8"},
+        }
+        self.preset_combo.bind('<<ComboboxSelected>>', self.on_preset_selected)
+
+        ttk.Label(options_frame, text="avatar_id:").grid(row=0, column=2, sticky=tk.W)
+        self.avatar_var = tk.StringVar()
+        ttk.Entry(options_frame, textvariable=self.avatar_var, width=30).grid(row=0, column=3, sticky=tk.W, padx=(5, 0))
+
+        ttk.Label(options_frame, text="voice_id:").grid(row=1, column=0, sticky=tk.W, pady=(5,0))
+        self.voice_var = tk.StringVar()
+        ttk.Entry(options_frame, textvariable=self.voice_var, width=30).grid(row=1, column=1, sticky=tk.W, pady=(5,0), padx=(5,15))
+
+        ttk.Button(options_frame, text="刷新头像/声音", command=self.refresh_avatars_voices).grid(row=1, column=2, sticky=tk.W, padx=(5,10))
+        self.avail_status_var = tk.StringVar(value="未加载")
+        ttk.Label(options_frame, textvariable=self.avail_status_var).grid(row=1, column=3, sticky=tk.W)
+
+        self._available_avatars = []
+        self._available_voices = []
+
+        self.download_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(options_frame, text="下载视频", variable=self.download_var).grid(row=0, column=4, rowspan=2, padx=(15,0))
+
+        self.parallel_var = tk.BooleanVar(value=self._parallel_enabled)
+        ttk.Checkbutton(options_frame, text="并发生成", variable=self.parallel_var,
+                        command=self._on_parallel_toggle).grid(row=0, column=5, rowspan=2, padx=(10,0))
+
+        ttk.Label(options_frame, text="输出目录:").grid(row=2, column=0, sticky=tk.W, pady=(8,0))
+        current_out_dir = self.generator.output_base_dir
+        self.output_dir_var = tk.StringVar(value=current_out_dir)
+        out_entry = ttk.Entry(options_frame, textvariable=self.output_dir_var, width=40)
+        out_entry.grid(row=2, column=1, columnspan=2, sticky=tk.W, pady=(8,0), padx=(5,10))
+
+        def browse_output_dir():
+            d = filedialog.askdirectory(initialdir=os.getcwd())
+            if d:
+                self.output_dir_var.set(d)
+                self._apply_output_dir_from_entry()
+
+        out_entry.bind("<FocusOut>", lambda event: self._apply_output_dir_from_entry())
+        ttk.Button(options_frame, text="浏览", command=browse_output_dir).grid(row=2, column=3, sticky=tk.W, pady=(8,0))
+
+        # 按钮框架
+        button_frame = ttk.Frame(self.main_frame)
+        button_frame.grid(row=10, column=0, columnspan=2, pady=20)
+
+        self.generate_btn = ttk.Button(button_frame, text="开始生成视频",
+                                      command=self.start_generation)
+        self.generate_btn.grid(row=0, column=0, padx=(0, 10))
+
+        ttk.Button(button_frame, text="查看已下载视频", command=self.show_downloaded_videos).grid(row=0, column=1, padx=(0, 10))
+        ttk.Button(button_frame, text="清除", command=self.clear_form).grid(row=0, column=2, padx=(0, 10))
+        ttk.Button(button_frame, text="退出", command=self.root.quit).grid(row=0, column=3)
+        ttk.Button(button_frame, text="复制状态", command=self.copy_status_to_clipboard).grid(row=0, column=4, padx=(0, 10))
+        ttk.Button(button_frame, text="队列监控", command=self.open_queue_monitor).grid(row=0, column=5, padx=(0, 10))
+
+        self.status_frame = ttk.LabelFrame(self.main_frame, text="状态信息", padding="10")
+        self.status_frame.grid(row=11, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(10, 0))
+        self.main_frame.rowconfigure(11, weight=1)
+        self.status_frame.columnconfigure(0, weight=1)
+        self.status_frame.rowconfigure(0, weight=1)
+
+        self.status_text = tk.Text(self.status_frame, height=8, wrap=tk.WORD, state=tk.DISABLED)
+        scrollbar = ttk.Scrollbar(self.status_frame, orient=tk.VERTICAL, command=self.status_text.yview)
+        self.status_text.configure(yscrollcommand=scrollbar.set)
+        self.status_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S))
+
+        self.status_text.bind('<Button-3>', self._on_status_right_click)
+
+        self.progress_var = tk.DoubleVar()
+        self.progress_bar = ttk.Progressbar(self.main_frame, variable=self.progress_var,
+                                           maximum=100, mode='determinate')
+        self.progress_bar.grid(row=12, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 0))
+
+        self.batch_progress_frame = ttk.LabelFrame(self.main_frame, text="批量生成进度", padding="10")
+
+        self.toggle_input_mode()
+
+    def query_userinfo(self):
+        """异步查询HeyGen用户信息并显示"""
+
+        def do_query():
+            self.userinfo_var.set("查询中...")
+            result = self.generator.get_user_info()
+            if 'error' in result:
+                self.userinfo_var.set("查询失败")
+                messagebox.showerror("用户信息查询失败", f"错误信息: {result['error']}")
+            else:
+                summary = []
+                for k, v in result.get('data', {}).items():
+                    summary.append(f"{k}: {v}")
+                summary_str = ", ".join(summary) if summary else str(result)
+                self.userinfo_var.set(summary_str[:60] + ("..." if len(summary_str) > 60 else ""))
+                messagebox.showinfo("HeyGen 用户信息", json.dumps(result, ensure_ascii=False, indent=2))
+
+        threading.Thread(target=do_query, daemon=True).start()
+
+    def query_quota(self):
+        """异步查询HeyGen剩余配额并显示"""
+
+        def do_query():
+            self.quota_var.set("查询中...")
+            result = self.generator.get_remaining_quota()
+            if 'error' in result:
+                self.quota_var.set("查询失败")
+                messagebox.showerror("配额查询失败", f"错误信息: {result['error']}")
+            else:
+                summary = []
+                for k, v in result.get('data', {}).items():
+                    summary.append(f"{k}: {v}")
+                summary_str = ", ".join(summary) if summary else str(result)
+                self.quota_var.set(summary_str[:60] + ("..." if len(summary_str) > 60 else ""))
+                messagebox.showinfo("HeyGen 剩余配额", json.dumps(result, ensure_ascii=False, indent=2))
+
+        threading.Thread(target=do_query, daemon=True).start()
 
         # 章节号
         self.chapter_label = ttk.Label(self.main_frame, text="章节号:")
@@ -284,15 +606,25 @@ class HeyGenGUI:
         self.download_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(options_frame, text="下载视频", variable=self.download_var).grid(row=0, column=4, rowspan=2, padx=(15,0))
 
+        # 并发开关
+        self.parallel_var = tk.BooleanVar(value=self._parallel_enabled)
+        ttk.Checkbutton(options_frame, text="并发生成", variable=self.parallel_var,
+                        command=self._on_parallel_toggle).grid(row=0, column=5, rowspan=2, padx=(10,0))
+
         # 输出目录选择
         ttk.Label(options_frame, text="输出目录:").grid(row=2, column=0, sticky=tk.W, pady=(8,0))
-        self.output_dir_var = tk.StringVar(value=self.generator.output_base_dir)
+        current_out_dir = self.generator.output_base_dir
+        self.output_dir_var = tk.StringVar(value=current_out_dir)
         out_entry = ttk.Entry(options_frame, textvariable=self.output_dir_var, width=40)
         out_entry.grid(row=2, column=1, columnspan=2, sticky=tk.W, pady=(8,0), padx=(5,10))
+
         def browse_output_dir():
             d = filedialog.askdirectory(initialdir=os.getcwd())
             if d:
                 self.output_dir_var.set(d)
+                self._apply_output_dir_from_entry()
+
+        out_entry.bind("<FocusOut>", lambda event: self._apply_output_dir_from_entry())
         ttk.Button(options_frame, text="浏览", command=browse_output_dir).grid(row=2, column=3, sticky=tk.W, pady=(8,0))
 
         # 按钮框架
@@ -355,59 +687,52 @@ class HeyGenGUI:
         mode = self.input_mode_var.get()
         index = len(self.input_entries) + 1
 
-        # 创建输入框框架
         entry_frame = ttk.Frame(self.entries_container)
         entry_frame.pack(fill=tk.X, pady=2)
 
         if mode == "multi_text":
-            # 文字输入框
-            label = ttk.Label(entry_frame, text=f"文字 {index}:")
-            label.pack(side=tk.LEFT, padx=(0, 5))
+            ttk.Label(entry_frame, text=f"文字 {index}:").pack(side=tk.LEFT, padx=(0, 5))
 
             text_widget = tk.Text(entry_frame, height=4, width=42, wrap=tk.WORD)
             text_widget.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
 
-            # resolution combobox for this input
-            res_var = tk.StringVar(value="720p" if "720p" in self.allowed_resolutions else self.allowed_resolutions[0])
+            default_res = getattr(self, '_resolution_pref', None)
+            if not default_res or default_res not in self.allowed_resolutions:
+                default_res = "720p" if "720p" in self.allowed_resolutions else self.allowed_resolutions[0]
+            res_var = tk.StringVar(value=default_res)
             res_combo = ttk.Combobox(entry_frame, textvariable=res_var, values=self.allowed_resolutions, width=6, state="readonly")
             res_combo.pack(side=tk.LEFT, padx=(0,5))
+            try:
+                res_var.trace_add('write', lambda *args, var=res_var: self._on_resolution_pref_change(var))
+            except Exception:
+                pass
 
             self.input_entries.append((text_widget, res_var))
-            self.input_vars.append(None)  # 文字用None作为占位符
-            seq_label = ttk.Label(entry_frame, text="编号: -")
-            seq_label.pack(side=tk.LEFT, padx=(5,5))
-            self.input_seq_labels.append(seq_label)
-            # 默认没有手动序号
-            self.input_manual_seq.append(None)
-            # 编辑按钮，允许用户手动设置 seq（会持久化到 status 文件）
-            idx_local = len(self.input_seq_labels) - 1
-            edit_btn = ttk.Button(entry_frame, text="编辑序号", command=lambda idx=idx_local: self._on_edit_seq(idx))
-            edit_btn.pack(side=tk.LEFT, padx=(2,5))
-
+            self.input_vars.append(None)
         elif mode == "multi_audio":
-            # 音频URL输入框
-            label = ttk.Label(entry_frame, text=f"音频 {index}:")
-            label.pack(side=tk.LEFT, padx=(0, 5))
+            ttk.Label(entry_frame, text=f"音频 {index}:").pack(side=tk.LEFT, padx=(0, 5))
 
             var = tk.StringVar()
             entry = ttk.Entry(entry_frame, textvariable=var, width=50)
             entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
 
-            self.input_entries.append(None)  # 音频用None作为占位符
+            self.input_entries.append(None)
             self.input_vars.append(var)
-            seq_label = ttk.Label(entry_frame, text="编号: -")
-            seq_label.pack(side=tk.LEFT, padx=(5,5))
-            self.input_seq_labels.append(seq_label)
-            # 手动序号占位
-            self.input_manual_seq.append(None)
-            idx_local = len(self.input_seq_labels) - 1
-            edit_btn = ttk.Button(entry_frame, text="编辑序号", command=lambda idx=idx_local: self._on_edit_seq(idx))
-            edit_btn.pack(side=tk.LEFT, padx=(2,5))
+        else:
+            ttk.Label(entry_frame, text=f"自定义 {index}").pack(side=tk.LEFT, padx=(0, 5))
+            text_widget = tk.Text(entry_frame, height=4, width=42, wrap=tk.WORD)
+            text_widget.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+            self.input_entries.append((text_widget, None))
+            self.input_vars.append(None)
 
-        # 删除按钮
-        delete_btn = ttk.Button(entry_frame, text="🗑️",
-                               command=lambda: self.remove_specific_entry(entry_frame))
-        delete_btn.pack(side=tk.RIGHT)
+        seq_label = ttk.Label(entry_frame, text="编号: -")
+        seq_label.pack(side=tk.LEFT, padx=(5,5))
+        self.input_seq_labels.append(seq_label)
+        self.input_manual_seq.append(None)
+        idx_local = len(self.input_seq_labels) - 1
+        ttk.Button(entry_frame, text="编辑序号", command=lambda idx=idx_local: self._on_edit_seq(idx)).pack(side=tk.LEFT, padx=(2,5))
+
+        ttk.Button(entry_frame, text="🗑️", command=lambda: self.remove_specific_entry(entry_frame)).pack(side=tk.RIGHT)
 
     def remove_input_entry(self):
         """删除最后一个输入框"""
@@ -559,14 +884,19 @@ class HeyGenGUI:
         self.input_entries.clear()
         self.input_vars.clear()
 
+        # 默认隐藏自定义输入容器，确保多段模式显示
+        self.custom_container.pack_forget()
+        if not self.multi_control_frame.winfo_manager():
+            self.multi_control_frame.pack(fill=tk.X, pady=(0, 10))
+        if not self.entries_container.winfo_manager():
+            self.entries_container.pack(fill=tk.BOTH, expand=True)
+
         if mode == "multi_text":
             # 多段文字模式
             self.multi_input_frame.config(text="文字内容 (每段生成一个视频)")
             # 默认创建3个文字输入框
             for i in range(3):
                 self.add_input_entry()
-            self.custom_label.grid_forget()
-            self.custom_text.grid_forget()
 
         elif mode == "multi_audio":
             # 多段音频模式
@@ -574,15 +904,15 @@ class HeyGenGUI:
             # 默认创建3个音频输入框
             for i in range(3):
                 self.add_input_entry()
-            self.custom_label.grid_forget()
-            self.custom_text.grid_forget()
 
         else:  # custom
             # 高级变量模式
             self.multi_input_frame.config(text="输入内容")
             # 隐藏多段输入，显示自定义变量
-            self.custom_label.grid(row=3, column=0, sticky=tk.W, pady=5)
-            self.custom_text.grid(row=3, column=1, sticky=(tk.W, tk.E), pady=5, padx=(10, 0))
+            self.multi_control_frame.pack_forget()
+            self.entries_container.pack_forget()
+            if not self.custom_container.winfo_manager():
+                self.custom_container.pack(fill=tk.BOTH, expand=True, pady=(0, 5))
 
     def on_preset_selected(self, event=None):
         """当预设被选择时，自动填充 avatar_id 和 voice_id（如果预设包含）"""
@@ -1382,15 +1712,9 @@ class HeyGenGUI:
 
         # 在开始前把界面上选择的输出目录应用到 generator，确保下载保存到用户期望的位置
         try:
-            out_dir = self.output_dir_var.get().strip() if hasattr(self, 'output_dir_var') else None
-            if out_dir:
-                # apply to generator and ensure directory exists
-                self.generator.set_output_directory(out_dir)
-                import os
-                os.makedirs(self.generator.output_base_dir, exist_ok=True)
-        except Exception:
-            # 不要因为输出目录的问题阻塞生成，记录到状态并继续
-            self.log_status("⚠️ 无法设置输出目录，使用默认目录")
+            self._apply_output_dir_from_entry()
+        except Exception as exc:
+            self.log_status(f"⚠️ 无法应用输出目录: {exc}")
 
         # 禁用生成按钮
         self.generate_btn.config(state=tk.DISABLED)
@@ -1477,6 +1801,26 @@ class HeyGenGUI:
                 # 多个输入，使用批量生成逻辑
                 self.generate_multi_videos_thread(inputs, lang, chapter, title, template_id)
 
+        except HeyGenStageError as stage_err:
+            detail = stage_err.as_dict()
+            stage_name = detail.get('stage') or '未知阶段'
+            core_msg = detail.get('message') or str(stage_err)
+            self.log_status(f"❌ 阶段 {stage_name}: {core_msg}")
+            status_code = detail.get('status_code')
+            if status_code:
+                self.log_status(f"   ↳ HTTP {status_code}")
+            resp_snippet = detail.get('response_snippet')
+            if resp_snippet:
+                self.log_status(f"   ↳ 响应片段: {resp_snippet}")
+            payload_snippet = detail.get('payload_snippet')
+            if payload_snippet:
+                self.log_status(f"   ↳ Payload: {payload_snippet}")
+            messagebox.showerror(
+                "生成失败",
+                f"阶段: {stage_name}\n详情: {core_msg}\n"
+                + (f"HTTP: {status_code}\n" if status_code else "")
+                + (f"响应片段: {resp_snippet}\n" if resp_snippet else "")
+            )
         except Exception as e:
             self.log_status(f"❌ 错误: {str(e)}")
             messagebox.showerror("生成失败", f"视频生成失败:\n{str(e)}")
@@ -1546,7 +1890,8 @@ class HeyGenGUI:
             task = {}
             # common fields
             task["lang"] = lang
-            task["chapter"] = chapter_base + i
+            # Chapter stays fixed unless用户特别指定；编号通过序号递增
+            task["chapter"] = chapter_base
             task["title"] = f"{title_base} - {i+1}"
             if template_id:
                 task["template_id"] = template_id
@@ -1623,8 +1968,10 @@ class HeyGenGUI:
             tasks.append((i, task))
 
         # 执行并发任务，使用 batch_mod.process_task
-        # 并发数由非空输入项数量决定（每段一任务）
         max_concurrent = max(1, total_inputs)
+        if not self.parallel_var.get():
+            max_concurrent = 1
+            self.log_status("⚙️ 已启用顺序模式 (并发关闭)")
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrent) as executor:
             future_to_index = {}
             for index, task in tasks:
@@ -1716,6 +2063,19 @@ class HeyGenGUI:
                         progress_vars[idx].set(0)
                         err_text = res.get('error') or ''
                         self.log_status(f"❌ 视频 {idx+1} 失败: {err_text}")
+                        detail = res.get('error_detail') or {}
+                        stage = detail.get('stage')
+                        if stage:
+                            self.log_status(f"   ↳ 阶段: {stage}")
+                        status_code = detail.get('status_code')
+                        if status_code:
+                            self.log_status(f"   ↳ HTTP {status_code}")
+                        resp_snippet = detail.get('response_snippet')
+                        if resp_snippet:
+                            self.log_status(f"   ↳ 响应片段: {resp_snippet}")
+                        payload_snippet = detail.get('payload_snippet')
+                        if payload_snippet:
+                            self.log_status(f"   ↳ Payload: {payload_snippet}")
                         # append recent download_errors.log tail to status area for easier debugging
                         try:
                             tail = self._gather_download_errors_tail(max_lines=20)

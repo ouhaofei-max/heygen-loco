@@ -185,4 +185,5 @@ __pycache__/
 release.zip
 tmp_release/
 test_assets/sample.bin
+.heygen_gui_status.json
 

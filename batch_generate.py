@@ -15,7 +15,7 @@ import concurrent.futures
 import threading
 import os
 
-from local_heygen import LocalHeyGenVideoGenerator
+from local_heygen import LocalHeyGenVideoGenerator, HeyGenStageError
 import requests
 
 # Preset avatar/voice pairs
@@ -37,7 +37,7 @@ PRESET_MAP["威廉"] = _PRESET_WILLIAM
 
 
 
-def create_avatar_video(api_key: str, avatar_id: str, voice_id: Optional[str], text: Optional[str], audio_url: Optional[str], dimension: Optional[Dict[str, int]] = None) -> Optional[str]:
+def create_avatar_video(api_key: str, avatar_id: str, voice_id: Optional[str], text: Optional[str], audio_url: Optional[str], dimension: Optional[Dict[str, int]] = None, title: Optional[str] = None) -> Optional[str]:
     """
     使用 HeyGen v2 视频生成端点，基于 avatar + voice 创建视频并返回 video_id。
 
@@ -66,6 +66,8 @@ def create_avatar_video(api_key: str, avatar_id: str, voice_id: Optional[str], t
     payload: Dict[str, Any] = {"video_inputs": [video_input]}
     if dimension:
         payload["dimension"] = dimension
+    if title:
+        payload["title"] = title
 
     resp = requests.post(url, headers=headers, json=payload, timeout=60)
     # Provide richer error information (include response body) to help debugging
@@ -83,7 +85,7 @@ def process_task(generator: LocalHeyGenVideoGenerator, task: Dict[str, Any], dow
                  timeout_seconds: int, max_retries: int, backoff_factor: float,
                  progress_callback=None, logger=None) -> Dict[str, Any]:
     result: Dict[str, Any] = {"task": task, "success": False, "video_id": None, "video_url": None,
-                              "filename": None, "error": None}
+                              "filename": None, "error": None, "error_detail": None}
 
     attempts = 0
     while attempts <= max_retries:
@@ -95,13 +97,63 @@ def process_task(generator: LocalHeyGenVideoGenerator, task: Dict[str, Any], dow
             custom_variables = task.get("custom_variables")
             lang = task.get("lang", "zh")
             chapter = int(task.get("chapter", 1))
-            title = task.get("title", f"Batch Video {chapter}")
             template_id = task.get("template_id") or None
+            seq = task.get('_seq') if isinstance(task.get('_seq'), int) else None
+            planned_filename = None
 
-            # report submitted
+            if custom_variables is None and text is None and audio_url is None:
+                raise ValueError("任务必须至少包含 text、audio_url 或 custom_variables 之一")
+
+            if custom_variables is None:
+                # ensure whitespace stripped for consistent titles
+                if text:
+                    text = text.strip()
+
+            # Pre-compute intended filename for HeyGen submission
+            title_base = task.get("title")
+            if not title_base:
+                title_base = f"Batch Video {chapter}"
+
+            if download:
+                try:
+                    if seq is None:
+                        setattr(generator, '_ensure_unique_next', True)
+                        planned_filename = generator._format_filename(lang=lang, chapter=chapter)
+                        try:
+                            import re
+                            m = re.search(r"-v(\d{3})\.mp4$", planned_filename)
+                            if m:
+                                seq = int(m.group(1))
+                                task['_seq'] = seq
+                        except Exception:
+                            pass
+                    else:
+                        planned_filename = generator._format_filename(lang=lang, chapter=chapter, seq_num=seq)
+                except Exception:
+                    planned_filename = None
+            else:
+                # 即便不下载，也希望用一致命名作为标题
+                if seq is None:
+                    try:
+                        seq = generator.get_next_sequence(lang, chapter)
+                        task['_seq'] = seq
+                    except Exception:
+                        seq = None
+                if seq is not None:
+                    planned_filename = f"ai-{lang}-{chapter}-v{int(seq):03d}.mp4"
+
+            if planned_filename:
+                basename = os.path.splitext(os.path.basename(planned_filename))[0]
+                title = basename
+                task['title'] = title
+            else:
+                title = title_base
+                task['title'] = title
+
+            # report submitted (use final title)
             if progress_callback:
                 try:
-                    progress_callback('submitted', 5, f"Task submitted: {task.get('title')}")
+                    progress_callback('submitted', 5, f"Task submitted: {title}")
                 except Exception:
                     pass
 
@@ -186,7 +238,7 @@ def process_task(generator: LocalHeyGenVideoGenerator, task: Dict[str, Any], dow
                                 progress_callback('creating', 20, f"Submitting avatar job (dim {dim['width']}x{dim['height']})")
                             except Exception:
                                 pass
-                        video_id = create_avatar_video(generator.api_key, avatar_id=avatar_id, voice_id=voice_id, text=text, audio_url=audio_url, dimension=dim)
+                        video_id = create_avatar_video(generator.api_key, avatar_id=avatar_id, voice_id=voice_id, text=text, audio_url=audio_url, dimension=dim, title=title)
                         if video_id:
                             dimension = dim
                             break
@@ -221,17 +273,7 @@ def process_task(generator: LocalHeyGenVideoGenerator, task: Dict[str, Any], dow
                 video_url = generator._poll_status(video_id=video_id, timeout_seconds=timeout_seconds, progress_callback=progress_callback)
                 if download:
                     # request generator to pick unique filename within target chapter dir
-                    try:
-                        setattr(generator, '_ensure_unique_next', True)
-                    except Exception:
-                        pass
-                        # Prefer explicit sequence number if provided by caller (to preserve input order)
-                        seq = task.get('_seq') if isinstance(task.get('_seq'), int) else None
-                        if seq is not None:
-                            filename = generator._format_filename(lang=lang, chapter=chapter, seq_num=seq)
-                        else:
-                            # legacy behavior: ask generator to compute next unique
-                            filename = generator._format_filename(lang=lang, chapter=chapter)
+                    filename = planned_filename or generator._format_filename(lang=lang, chapter=chapter, seq_num=seq)
 
                     # If user configured to use worker, enqueue persistent download task
                     use_worker = os.getenv('HEYGEN_USE_WORKER', '0').strip() == '1'
@@ -291,6 +333,7 @@ def process_task(generator: LocalHeyGenVideoGenerator, task: Dict[str, Any], dow
                     chapter=chapter,
                     title=title,
                     template_id=template_id,
+                    seq_num=seq,
                     dimension=task.get('dimension'),
                     progress_callback=progress_callback
                 )
@@ -396,9 +439,19 @@ def process_task(generator: LocalHeyGenVideoGenerator, task: Dict[str, Any], dow
                         pass
                 return result
 
+        except HeyGenStageError as stage_err:
+            result["error"] = str(stage_err)
+            result["error_detail"] = stage_err.as_dict()
+            if attempts <= max_retries:
+                sleep_time = backoff_factor * (2 ** (attempts - 1))
+                time.sleep(sleep_time)
+                continue
+            else:
+                return result
         except Exception as e:
             # on failure, retry with backoff
             result["error"] = str(e)
+            result["error_detail"] = None
             if attempts <= max_retries:
                 sleep_time = backoff_factor * (2 ** (attempts - 1))
                 time.sleep(sleep_time)
