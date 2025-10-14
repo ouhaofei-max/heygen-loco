@@ -86,7 +86,13 @@ echo "Using python: $(command -v "$PYTHON" 2>/dev/null || echo $PYTHON)"
 # If a bundled app exists in dist, prefer running its executable. This helps
 # exercise the same runtime as distributed users will run.
 APP_EXEC="dist/gui_heygen.app/Contents/MacOS/gui_heygen"
-if [ -x "$APP_EXEC" ]; then
+# Allow forcing the launcher to run the source instead of the bundled app by creating a file named
+# .use_source in the repository root or by setting environment variable USE_SOURCE=1. This makes it
+# easy to test code changes without rebuilding the .app.
+if [ "${USE_SOURCE-}" = "1" ] || [ -f ".use_source" ]; then
+    echo "USE_SOURCE active: running source gui_heygen.py instead of bundled app"
+else
+    if [ -x "$APP_EXEC" ]; then
 	echo "Found app executable: $APP_EXEC"
 	HOST_ARCH=$(uname -m)
 	BIN_ARCH=$(file "$APP_EXEC" | awk -F: '{print $2}')
@@ -97,6 +103,8 @@ if [ -x "$APP_EXEC" ]; then
 		fi
 	fi
 	exec "$APP_EXEC"
+    fi
+fi
 fi
 
 # Fallback: run the python script (same as before)
