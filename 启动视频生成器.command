@@ -103,8 +103,7 @@ else
 		fi
 	fi
 	exec "$APP_EXEC"
-    fi
-fi
+	fi
 fi
 
 # Fallback: run the python script (same as before)
