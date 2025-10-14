@@ -34,4 +34,21 @@ fi
 
 echo "Using python: $(command -v "$PYTHON" 2>/dev/null || echo $PYTHON)"
 
+# If a bundled app exists in dist, prefer running its executable. This helps
+# exercise the same runtime as distributed users will run.
+APP_EXEC="dist/gui_heygen.app/Contents/MacOS/gui_heygen"
+if [ -x "$APP_EXEC" ]; then
+	echo "Found app executable: $APP_EXEC"
+	HOST_ARCH=$(uname -m)
+	BIN_ARCH=$(file "$APP_EXEC" | awk -F: '{print $2}')
+	if [ "$HOST_ARCH" = "arm64" ] && echo "$BIN_ARCH" | grep -q "x86_64"; then
+		if command -v arch >/dev/null 2>&1; then
+			echo "Running bundled executable under Rosetta: arch -x86_64 $APP_EXEC"
+			exec arch -x86_64 "$APP_EXEC"
+		fi
+	fi
+	exec "$APP_EXEC"
+fi
+
+# Fallback: run the python script (same as before)
 exec "$PYTHON" gui_heygen.py

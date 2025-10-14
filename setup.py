@@ -15,7 +15,8 @@ OPTIONS = {
     # include vendored packages under vendor/ to ensure py2app collects them
     'packages': ['requests', 'jaraco', 'jaraco.text', 'vendor.jaraco', 'vendor.jaraco.text'],
     # Add any hidden imports here if py2app misses them, e.g. 'dotenv'
-    'includes': ['dotenv', 'requests', 'jaraco', 'jaraco.text', 'vendor.jaraco', 'vendor.jaraco.text'],
+    # include charset_normalizer to satisfy requests' optional dependency
+    'includes': ['dotenv', 'requests', 'charset_normalizer', 'jaraco', 'jaraco.text', 'vendor.jaraco', 'vendor.jaraco.text'],
     # Exclude some heavy or vendored packages that can cause duplicate
     # dist-info copy errors on mac filesystems during collection.
     'excludes': ['wheel', 'setuptools._vendor', 'pkg_resources._vendor'],
