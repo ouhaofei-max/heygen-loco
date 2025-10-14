@@ -49,16 +49,24 @@ fi
 if [ ! -d ".venv" ]; then
 	echo "No .venv found — attempting to bootstrap dependencies..."
 	if [ -x "./bootstrap_install_deps.sh" ]; then
-		# Run interactive bootstrap so user can approve Homebrew/python install when needed
-		./bootstrap_install_deps.sh || {
-			echo "Bootstrap failed. To retry manually run: ./bootstrap_install_deps.sh" >&2
-			echo "Or install Python3 and run: python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt" >&2
+		# Run interactive bootstrap; log output so double-click users can inspect failures
+		echo "Running bootstrap_install_deps.sh (logs -> /tmp/bootstrap_install.log)"
+		./bootstrap_install_deps.sh 2>&1 | tee /tmp/bootstrap_install.log || {
+			echo "Bootstrap failed. See /tmp/bootstrap_install.log for details." >&2
+			# Try to open the log for the user (works when launched from Finder)
+			if command -v open >/dev/null 2>&1; then
+				open -a TextEdit /tmp/bootstrap_install.log || true
+			fi
 			# Continue anyway (fall back to system python)
 		}
 		# If bootstrap succeeded, activate venv
 		if [ -f ".venv/bin/activate" ]; then
 			# shellcheck disable=SC1091
 			source .venv/bin/activate
+			# show the successful log briefly for user visibility
+			if [ -f /tmp/bootstrap_install.log ] && command -v open >/dev/null 2>&1; then
+				open -a TextEdit /tmp/bootstrap_install.log || true
+			fi
 		fi
 	else
 		echo "bootstrap_install_deps.sh not found or not executable; skipping automatic bootstrap." >&2
