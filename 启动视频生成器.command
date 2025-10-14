@@ -24,6 +24,26 @@ if [ -f ".venv/bin/activate" ]; then
 	source .venv/bin/activate
 fi
 
+# If no virtualenv exists, attempt to bootstrap dependencies automatically
+if [ ! -d ".venv" ]; then
+	echo "No .venv found — attempting to bootstrap dependencies..."
+	if [ -x "./bootstrap_install_deps.sh" ]; then
+		# Run interactive bootstrap so user can approve Homebrew/python install when needed
+		./bootstrap_install_deps.sh || {
+			echo "Bootstrap failed. To retry manually run: ./bootstrap_install_deps.sh" >&2
+			echo "Or install Python3 and run: python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt" >&2
+			# Continue anyway (fall back to system python)
+		}
+		# If bootstrap succeeded, activate venv
+		if [ -f ".venv/bin/activate" ]; then
+			# shellcheck disable=SC1091
+			source .venv/bin/activate
+		fi
+	else
+		echo "bootstrap_install_deps.sh not found or not executable; skipping automatic bootstrap." >&2
+	fi
+fi
+
 # Prefer Python from the activated venv; fall back to system python3
 PYTHON="${PYTHON:-python3}"
 
