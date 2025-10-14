@@ -24,6 +24,27 @@ if [ -f ".venv/bin/activate" ]; then
 	source .venv/bin/activate
 fi
 
+# If a venv exists, verify key packages are present; if missing, attempt bootstrap
+if [ -d ".venv" ]; then
+	VENV_PY=".venv/bin/python"
+	if [ -x "$VENV_PY" ]; then
+		echo "Checking venv packages..."
+		# check for a few key imports: requests, dotenv
+		if ! "$VENV_PY" -c "import importlib,sys; sys.exit(0 if importlib.util.find_spec('requests') and importlib.util.find_spec('dotenv') else 1)" 2>/dev/null; then
+			echo "Required packages missing in .venv — running bootstrap to (re)install. Logs: /tmp/bootstrap_install.log"
+			if [ -x "./bootstrap_install_deps.sh" ]; then
+				./bootstrap_install_deps.sh 2>&1 | tee /tmp/bootstrap_install.log || echo "bootstrap failed; check /tmp/bootstrap_install.log" >&2
+				# activate again in case bootstrap created a different venv
+				if [ -f ".venv/bin/activate" ]; then
+					# shellcheck disable=SC1091
+					source .venv/bin/activate
+				fi
+			else
+				echo "bootstrap_install_deps.sh not found or not executable; skipping." >&2
+			fi
+		fi
+	fi
+fi
 # If no virtualenv exists, attempt to bootstrap dependencies automatically
 if [ ! -d ".venv" ]; then
 	echo "No .venv found — attempting to bootstrap dependencies..."
