@@ -225,13 +225,13 @@ def process_task(generator: LocalHeyGenVideoGenerator, task: Dict[str, Any], dow
                         setattr(generator, '_ensure_unique_next', True)
                     except Exception:
                         pass
-                        # Prefer explicit sequence number if provided by caller (to preserve input order)
-                        seq = task.get('_seq') if isinstance(task.get('_seq'), int) else None
-                        if seq is not None:
-                            filename = generator._format_filename(lang=lang, chapter=chapter, seq_num=seq)
-                        else:
-                            # legacy behavior: ask generator to compute next unique
-                            filename = generator._format_filename(lang=lang, chapter=chapter)
+                    # Prefer explicit sequence number if provided by caller (to preserve input order)
+                    seq = task.get('_seq') if isinstance(task.get('_seq'), int) else None
+                    if seq is not None:
+                        filename = generator._format_filename(lang=lang, chapter=chapter, seq_num=seq)
+                    else:
+                        # legacy behavior: ask generator to compute next unique
+                        filename = generator._format_filename(lang=lang, chapter=chapter)
 
                     # If user configured to use worker, enqueue persistent download task
                     use_worker = os.getenv('HEYGEN_USE_WORKER', '0').strip() == '1'
